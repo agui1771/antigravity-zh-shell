@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Antigravity 中文</string>
+    <string name="service_desc">中文壳：读取正版界面并把点击输入映射给正版</string>
+</resources>
