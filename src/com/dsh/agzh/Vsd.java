@@ -298,6 +298,9 @@ public final class Vsd {
     /** 起守护 → 等健康 → 开无障碍。可从任意后台线程调，内部节流。 */
     public static boolean ensure(Context c) {
         if (healthy(c)) {
+            // 守护已在跑也不能直接返回：force-stop/覆盖安装后，系统会把本服务从
+            // enabled_accessibility_services 里去掉；这里必须顺手把它加回来。
+            if (!isAccessibilityEnabled(c)) enableAccessibility(c);
             lastMsg = "";
             return true;
         }
