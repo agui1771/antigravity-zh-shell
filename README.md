@@ -7,6 +7,8 @@
 - 支持首页、新对话、对话、模型选择、思考强度、设置、弹出菜单等主要页面。
 
 > **非官方项目，与 Google 无关联。** 需要自备正版 Antigravity App 并登录。详见 [免责声明](#免责声明)。
+>
+> APK 在 [Releases](https://github.com/agui1771/antigravity-zh-shell/releases) 里；也可以自己从源码构建。
 
 ![对话页](docs/screenshots/conversation.png)
 
