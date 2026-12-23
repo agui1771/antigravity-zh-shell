@@ -15,42 +15,30 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
- * 虚拟屏守护 vsd 的自举与安全管理：
- *  - 使用 Shizuku（uid 2000）在 /data/local/tmp/agzh-vsd (0700) 隔离目录部署 vs-daemon.dex (0400) 与 token (0600)
- *  - 拷贝完成后立即清除 App 外部目录临时文件，避免明文 token 与 DEX 长期残留
- *  - 使用 A11ySettingsHelper 按冒号精确管理 enabled_accessibility_services，不破坏其他无障碍服务
- *  - 缓存虚拟屏 displayId / 尺寸，提供定向虚拟屏 KEYCODE_BACK 注入与 /launch 封装
+ * 虚拟屏守护 vsd 的自举：
+ *  - 用 Shizuku（uid 2000）把 vs-daemon.dex 起成 app_process 进程（默认 18243）
+ *  - token 由本 App 生成，落在 App 外部文件目录，token/端口同时存在 SharedPreferences
+ *  - 顺手用 shell 把本 App 的无障碍服务加进 enabled_accessibility_services
+ * 这样不再依赖 Tdsh 预先起好的 18241 或写死的 token。
  */
 public final class Vsd {
     static final String TAG = "AgZh";
     static final int DEFAULT_PORT = 18243;
     static final String PREF = "vsd";
-    static final String SHELL_DIR = "/data/local/tmp/agzh-vsd";
-    static final String SHELL_DEX = SHELL_DIR + "/vs-daemon.dex";
-    static final String SHELL_TOKEN = SHELL_DIR + "/token";
-    static final String SHELL_LOG = SHELL_DIR + "/vsd.log";
-    static final String TARGET_PKG = "com.google.android.apps.antigravity";
-    static final String TARGET_ACT = ".mobile.MobileMainActivity";
-
-    private static final Pattern DISPLAY_ID_PAT = Pattern.compile("\"displayId\"\\s*:\\s*(\\d+)");
-    private static final Pattern WIDTH_PAT = Pattern.compile("\"width\"\\s*:\\s*(\\d+)");
-    private static final Pattern HEIGHT_PAT = Pattern.compile("\"height\"\\s*:\\s*(\\d+)");
+    static final String SHELL_DEX = "/data/local/tmp/agzh-vsd.dex";
+    static final String SHELL_TOKEN = "/data/local/tmp/agzh-vsd.token";
+    static final String SHELL_LOG = "/data/local/tmp/agzh-vsd.log";
 
     static volatile boolean busy = false;
     static volatile long lastTry = 0;
     static volatile long lastReq = 0;
     static volatile String lastMsg = "";
     static volatile Object daemonProc = null;
+    // 主线程不能做网络请求；主线程只读这个缓存，真实探测都在后台线程里做。
     static volatile boolean cachedHealthy = false;
-    static volatile int cachedDisplayId = -1;
-    static volatile int cachedWidth = 636;
-    static volatile int cachedHeight = 1400;
 
     private Vsd() {}
 
@@ -62,41 +50,13 @@ public final class Vsd {
         return prefs(c).getInt("port", DEFAULT_PORT);
     }
 
-    public static int displayWidth() {
-        return cachedWidth > 0 ? cachedWidth : 636;
-    }
-
-    public static int displayHeight() {
-        return cachedHeight > 0 ? cachedHeight : 1400;
-    }
-
-    public static int primaryDisplayId(Context c) {
-        if (cachedDisplayId > 0) return cachedDisplayId;
-        if (Looper.myLooper() == Looper.getMainLooper()) return cachedDisplayId;
-        String resp = get(c, "/list");
-        parseListMeta(resp);
-        return cachedDisplayId;
-    }
-
-    private static void parseListMeta(String json) {
-        if (json == null || json.isEmpty()) return;
-        try {
-            Matcher dm = DISPLAY_ID_PAT.matcher(json);
-            if (dm.find()) cachedDisplayId = Integer.parseInt(dm.group(1));
-            Matcher wm = WIDTH_PAT.matcher(json);
-            if (wm.find()) cachedWidth = Integer.parseInt(wm.group(1));
-            Matcher hm = HEIGHT_PAT.matcher(json);
-            if (hm.find()) cachedHeight = Integer.parseInt(hm.group(1));
-        } catch (Throwable ignored) {}
-    }
-
     public static String token(Context c) {
         SharedPreferences p = prefs(c);
         String t = p.getString("token", "");
         if (t.length() < 16) {
             byte[] b = new byte[16];
             new SecureRandom().nextBytes(b);
-            StringBuilder sb = new StringBuilder(32);
+            StringBuilder sb = new StringBuilder();
             for (byte x : b) sb.append(String.format("%02x", x));
             t = sb.toString();
             p.edit().putString("token", t).apply();
@@ -118,59 +78,34 @@ public final class Vsd {
 
     static void copyDex(Context c) throws Exception {
         File f = dexFile(c);
-        InputStream is = null;
-        OutputStream os = null;
-        try {
-            is = c.getAssets().open("vsd/vs-daemon.dex");
-            os = new FileOutputStream(f);
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-            os.flush();
-            f.setReadable(true, false);
-            Log.i(TAG, "vsd dex staged bytes=" + f.length());
-        } finally {
-            if (os != null) try { os.close(); } catch (Throwable ignored) {}
-            if (is != null) try { is.close(); } catch (Throwable ignored) {}
-        }
+        InputStream is = c.getAssets().open("vsd/vs-daemon.dex");
+        OutputStream os = new FileOutputStream(f);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+        os.close();
+        is.close();
+        f.setReadable(true, false);
+        Log.i(TAG, "vsd dex " + f.length() + " -> " + f.getAbsolutePath());
     }
 
     static void writeToken(Context c) throws Exception {
         File f = tokenFile(c);
-        FileOutputStream os = null;
-        try {
-            os = new FileOutputStream(f);
-            os.write((token(c) + "\n").getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            f.setReadable(true, false);
-        } finally {
-            if (os != null) try { os.close(); } catch (Throwable ignored) {}
-        }
-    }
-
-    private static void cleanupStagingFiles(Context c) {
-        try {
-            File df = dexFile(c);
-            if (df.exists()) df.delete();
-        } catch (Throwable ignored) {}
-        try {
-            File tf = tokenFile(c);
-            if (tf.exists()) tf.delete();
-        } catch (Throwable ignored) {}
+        FileOutputStream os = new FileOutputStream(f);
+        os.write((token(c) + "\n").getBytes("UTF-8"));
+        os.close();
+        f.setReadable(true, false);
     }
 
     public static boolean healthy(Context c) {
         if (Looper.myLooper() == Looper.getMainLooper()) return cachedHealthy;
-        String resp = get(c, "/list");
-        boolean ok = resp != null;
-        if (ok) parseListMeta(resp);
+        boolean ok = get(c, "/list") != null;
         cachedHealthy = ok;
         return ok;
     }
 
     static String get(Context c, String path) {
         HttpURLConnection con = null;
-        InputStream is = null;
         try {
             con = (HttpURLConnection) new URL("http://127.0.0.1:" + port(c) + path).openConnection();
             con.setConnectTimeout(700);
@@ -181,62 +116,18 @@ public final class Vsd {
                 Log.w(TAG, "vsd http " + path + " code=" + code);
                 return null;
             }
-            is = con.getInputStream();
+            InputStream is = con.getInputStream();
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] buf = new byte[2048];
             int n;
             while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
-            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+            is.close();
+            return new String(bo.toByteArray(), "UTF-8");
         } catch (Throwable t) {
             Log.w(TAG, "vsd http " + path + " err=" + t);
             return null;
         } finally {
-            if (is != null) try { is.close(); } catch (Throwable ignored) {}
             if (con != null) con.disconnect();
-        }
-    }
-
-    /** 启动正版 Antigravity 到虚拟屏 slot 0。仅允许启动官方目标包名。 */
-    public static boolean launchTarget(Context c) {
-        HttpURLConnection con = null;
-        OutputStream os = null;
-        try {
-            con = (HttpURLConnection) new URL("http://127.0.0.1:" + port(c) + "/launch").openConnection();
-            con.setConnectTimeout(1500);
-            con.setReadTimeout(2500);
-            con.setRequestMethod("POST");
-            con.setDoOutput(true);
-            con.setRequestProperty("x-token", token(c));
-            con.setRequestProperty("Content-Type", "application/json");
-            String body = "{\"pkg\":\"" + TARGET_PKG + "\",\"act\":\"" + TARGET_ACT + "\",\"i\":0,\"wm\":5}";
-            os = con.getOutputStream();
-            os.write(body.getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            os.close();
-            os = null;
-            int code = con.getResponseCode();
-            Log.i(TAG, "launch->" + code);
-            return code == 200;
-        } catch (Throwable t) {
-            Log.e(TAG, "launch", t);
-            return false;
-        } finally {
-            if (os != null) try { os.close(); } catch (Throwable ignored) {}
-            if (con != null) con.disconnect();
-        }
-    }
-
-    /** 通过 Shizuku 向指定虚拟屏注入 KEYCODE_BACK (4)。严禁对物理主屏 displayId <= 0 调用。 */
-    public static boolean sendBackKey(int displayId) {
-        if (displayId <= 0) return false;
-        try {
-            if (!shizukuBinderAlive() || !shizukuGranted()) return false;
-            shellWait("input -d " + displayId + " keyevent 4");
-            Log.i(TAG, "backKey d" + displayId);
-            return true;
-        } catch (Throwable t) {
-            Log.e(TAG, "sendBackKey", t);
-            return false;
         }
     }
 
@@ -274,6 +165,10 @@ public final class Vsd {
         }
     }
 
+    /**
+     * 让 Shizuku 以 shell 身份跑一条命令：直接调 IShizukuService.newProcess。
+     * （这个 SDK 版本里 Shizuku.newProcess 是 private，只能拿 getBinder() 走 AIDL。）
+     */
     static Object shell(String cmd) throws Exception {
         Object binder = shizukuClass().getMethod("getBinder").invoke(null);
         Class<?> stub = Class.forName("moe.shizuku.server.IShizukuService$Stub");
@@ -283,12 +178,14 @@ public final class Vsd {
         return m.invoke(svc, new String[]{"/system/bin/sh", "-c", cmd}, null, "/data/local/tmp");
     }
 
+    /** 跑一条短命令并等它结束（pkill / cp 用；不等待会和后面的启动赛跑）。 */
     static void shellWait(String cmd) throws Exception {
         Object rp = shell(cmd);
         if (rp == null) return;
         try {
             rp.getClass().getMethod("waitFor").invoke(rp);
         } catch (Throwable t) {
+            // 个别版本没有 waitFor 代理：退化成轮询 alive
             for (int i = 0; i < 100; i++) {
                 try {
                     Object a = rp.getClass().getMethod("alive").invoke(rp);
@@ -303,7 +200,9 @@ public final class Vsd {
         try {
             String v = Settings.Secure.getString(c.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            return A11ySettingsHelper.containsService(v, c.getPackageName(), ZhService.class.getName());
+            if (v == null) return false;
+            String comp = c.getPackageName() + "/" + ZhService.class.getName();
+            return v.contains(comp);
         } catch (Throwable t) {
             return false;
         }
@@ -314,8 +213,12 @@ public final class Vsd {
             if (!shizukuBinderAlive() || !shizukuGranted()) return false;
             String cur = Settings.Secure.getString(c.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            String updated = A11ySettingsHelper.addService(cur, c.getPackageName(), ZhService.class.getName());
-            shellWait("settings put secure enabled_accessibility_services " + shq(updated)
+            if (cur == null || "null".equals(cur)) cur = "";
+            String comp = c.getPackageName() + "/" + ZhService.class.getName();
+            if (!cur.contains(comp)) {
+                cur = cur.length() == 0 ? comp : cur + ":" + comp;
+            }
+            shell("settings put secure enabled_accessibility_services " + shq(cur)
                     + "; settings put secure accessibility_enabled 1");
             Log.i(TAG, "vsd a11y enabled");
             return true;
@@ -325,18 +228,27 @@ public final class Vsd {
         }
     }
 
+    /**
+     * 服务已经在 enabled_accessibility_services 里，但被 force-stop/覆盖安装后系统不会重新绑定。
+     * 写一次"先去掉再加回来"逼系统重新 bind。调用方应只在 ZhService 没连上时节流调用。
+     */
     static boolean kickAccessibility(Context c) {
         try {
             if (!shizukuBinderAlive() || !shizukuGranted()) return false;
             String cur = Settings.Secure.getString(c.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            if (A11ySettingsHelper.containsService(cur, c.getPackageName(), ZhService.class.getName())) {
-                String without = A11ySettingsHelper.removeService(cur, c.getPackageName(), ZhService.class.getName());
-                shellWait("settings put secure enabled_accessibility_services " + shq(without));
-                Thread.sleep(400);
+            if (cur == null || "null".equals(cur)) cur = "";
+            String comp = c.getPackageName() + "/" + ZhService.class.getName();
+            if (cur.contains(comp)) {
+                String without = cur.replace(comp, "");
+                while (without.endsWith(":") || without.endsWith(" ")) without = without.substring(0, without.length() - 1);
+                while (without.startsWith(":") || without.startsWith(" ")) without = without.substring(1);
+                while (without.contains("::")) without = without.replace("::", ":");
+                shell("settings put secure enabled_accessibility_services " + shq(without));
+                Thread.sleep(500);
             }
-            String full = A11ySettingsHelper.addService(cur, c.getPackageName(), ZhService.class.getName());
-            shellWait("settings put secure enabled_accessibility_services " + shq(full)
+            String full = cur.contains(comp) ? cur : (cur.length() == 0 ? comp : cur + ":" + comp);
+            shell("settings put secure enabled_accessibility_services " + shq(full)
                     + "; settings put secure accessibility_enabled 1");
             Log.i(TAG, "vsd a11y kick");
             return true;
@@ -359,18 +271,15 @@ public final class Vsd {
             }
             copyDex(c);
             writeToken(c);
-            // 单独执行 pkill，避免与后续启动命令同处一个 sh -c 导致自杀。
+            // 注意：pkill 必须单独一条命令跑。要是和后面的 app_process 写在同一条 sh -c 里，
+            // 这条 shell 自己的命令行也含 "dsh.VsDaemon"，会被自己 pkill 掉（实测踩过）。
             shellWait("pkill -f 'dsh[.]VsDaemon' >/dev/null 2>&1");
-            // 使用 0700 隔离目录并立即收紧权限（dex 0400 只读，兼容 Android 14+ 只读 DEX 限制；token 0600）。
-            String stageDex = shq(dexFile(c).getAbsolutePath());
-            String stageToken = shq(tokenFile(c).getAbsolutePath());
-            shellWait("rm -rf " + SHELL_DIR
-                    + " && mkdir -m 700 " + SHELL_DIR
-                    + " && cp " + stageDex + " " + SHELL_DEX
-                    + " && cp " + stageToken + " " + SHELL_TOKEN
-                    + " && chmod 400 " + SHELL_DEX
-                    + " && chmod 600 " + SHELL_TOKEN);
-            Object rp = shell("umask 077; export CLASSPATH=" + SHELL_DEX + "; "
+            // 先把 dex/token 拷进 /data/local/tmp
+            shellWait("cp " + shq(dexFile(c).getAbsolutePath()) + " " + SHELL_DEX + "; "
+                    + "cp " + shq(tokenFile(c).getAbsolutePath()) + " " + SHELL_TOKEN);
+            // 关键：远端 shell 一退出，Shizuku 会把它的子进程一起带走。所以让这条 shell
+            // 用 wait 守着 vsd（vsd 死则 shell 退），并把 IRemoteProcess 一直攥在静态字段里。
+            Object rp = shell("export CLASSPATH=" + SHELL_DEX + "; "
                     + "nohup app_process /system/bin dsh.VsDaemon " + port(c) + " " + SHELL_TOKEN
                     + " >>" + SHELL_LOG + " 2>&1 </dev/null & wait");
             daemonProc = rp;
@@ -383,15 +292,14 @@ public final class Vsd {
             Log.e(TAG, "startDaemon", t);
             lastMsg = "启动守护失败：" + t;
             return false;
-        } finally {
-            // 拷贝入隔离目录后立即清除外部目录中的明文 token 与临时 dex。
-            cleanupStagingFiles(c);
         }
     }
 
     /** 起守护 → 等健康 → 开无障碍。可从任意后台线程调，内部节流。 */
     public static boolean ensure(Context c) {
         if (healthy(c)) {
+            // 守护已在跑也不能直接返回：force-stop/覆盖安装后，系统会把本服务从
+            // enabled_accessibility_services 里去掉；这里必须顺手把它加回来。
             if (!isAccessibilityEnabled(c)) enableAccessibility(c);
             lastMsg = "";
             return true;
@@ -407,7 +315,7 @@ public final class Vsd {
                     try { Thread.sleep(500); } catch (Throwable ignored) {}
                     if (healthy(c)) { ok = true; break; }
                 }
-                if (!ok) lastMsg = "守护启动超时（" + SHELL_LOG + "）";
+                if (!ok) lastMsg = "守护启动超时（/data/local/tmp/agzh-vsd.log）";
             }
             if (ok) {
                 enableAccessibility(c);

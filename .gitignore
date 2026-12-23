@@ -1,12 +1,6 @@
 build/
-*.apk
 *.keystore
 *.jks
-*.pk8
-*.pem
-tests/out/
-__pycache__/
-*.pyc
 local.properties
 .idea/
 .DS_Store

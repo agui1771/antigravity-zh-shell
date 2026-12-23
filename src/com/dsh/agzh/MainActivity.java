@@ -1,28 +1,34 @@
 package com.dsh.agzh;
 
 import android.app.Activity;
+import android.content.ContentValues;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
-import android.text.Editable;
-import android.text.InputType;
 import android.text.TextUtils;
+import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -33,9 +39,10 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 中文壳：独立的前台界面，读虚拟屏上正版的节点树来画中文界面；
@@ -62,15 +69,13 @@ public class MainActivity extends Activity {
     private boolean launching = false;
     private long lastSnapshotAt = 0;
     private long lastSeenEvent = 0;
-    private final ExecutorService prepExec = Executors.newSingleThreadExecutor();
-    private final ExecutorService snapExec = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ExecutorService prepExec = java.util.concurrent.Executors.newSingleThreadExecutor();
     private volatile boolean prepPending = false;
-    private volatile boolean snapPending = false;
     private long lastPrep = 0;
     private long lastKick = 0;
     private String setupShownHint = "";
     private String cacheKey = "";
-    private volatile boolean prefetching = false;
+    private boolean prefetching = false;
     private volatile int cacheVersion = 0;
     private int renderedPage = -1;
     private String renderedKey = "";
@@ -78,7 +83,28 @@ public class MainActivity extends Activity {
     private ScrollView pageScroll = null;
     private Typeface baseTypeface;
     private Bitmap underBitmap;
-    private final List<PrefetchCache.Block> cache = new ArrayList<>();
+    private final List<CBlock> cache = new ArrayList<>();
+    private static class CBlock {
+        final int kind; final String raw; final int top;
+        CBlock(int k, String r) { this(k, r, 0); }
+        CBlock(int k, String r, int t) { kind = k; raw = r; top = t; }
+    }
+    private final Runnable captureTask = new Runnable() {
+        @Override public void run() {
+            try {
+                if (root == null || root.getWidth() <= 0 || root.getHeight() <= 0) return;
+                Bitmap bmp = Bitmap.createBitmap(root.getWidth(), root.getHeight(), Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(bmp);
+                root.draw(c);
+                java.io.File dir = getExternalFilesDir(null);
+                if (dir == null) return;
+                java.io.OutputStream os = new java.io.FileOutputStream(new java.io.File(dir, "shellview.png"));
+                bmp.compress(Bitmap.CompressFormat.PNG, 90, os);
+                os.close();
+                bmp.recycle();
+            } catch (Throwable t) { Log.e("AgZh", "capture", t); }
+        }
+    };
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (destroyed) return;
@@ -86,6 +112,8 @@ public class MainActivity extends Activity {
             h.postDelayed(this, 450);
         }
     };
+
+    private static final Pattern TIME_PAT = Pattern.compile("^\\d+\\s*(秒|秒钟|分钟|小时|天|周|个月|年).*|^(刚刚|刚刚前|now)$|^\\d+.*前$");
 
     @Override
     protected void onCreate(Bundle b) {
@@ -97,48 +125,56 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
         root.setPadding(0, dp(6), 0, 0);
-        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
-            @Override
-            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                int top = 0;
-                int bottom = 0;
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets sys = insets.getInsets(
-                            WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-                    top = sys.top;
-                    bottom = sys.bottom;
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    bottom = insets.getSystemWindowInsetBottom();
-                }
-                v.setPadding(0, Math.max(dp(6), top), 0, bottom);
-                return insets;
-            }
-        });
         try {
             baseTypeface = Typeface.createFromAsset(getAssets(), "fonts/NotoSansSC-Regular.otf");
         } catch (Throwable t) {
             baseTypeface = Typeface.create("sans-serif", Typeface.NORMAL);
         }
         setContentView(root);
+        try {
+            IntentFilter flt = new IntentFilter("com.dsh.agzh.CAPTURE");
+            if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(capReceiver, flt, Context.RECEIVER_EXPORTED);
+            else registerReceiver(capReceiver, flt);
+        } catch (Throwable ignored) {}
         h.post(poll);
     }
 
-    /** 通过虚拟屏守护把正版拉起到虚拟屏 0 号屏。 */
+    private final BroadcastReceiver capReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context ctx, Intent it) {
+            h.post(captureTask);
+        }
+    };
+
+    /** 通过虚拟屏守护（本机 18241）把正版拉起到虚拟屏 0 号屏。 */
     private void autoLaunch() {
         long now = System.currentTimeMillis();
         if (launching || now - lastLaunch < 15000) return;
         lastLaunch = now;
         launching = true;
-        prepExec.execute(new Runnable() {
+        new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    Vsd.launchTarget(MainActivity.this);
+                    String token = Vsd.token(MainActivity.this);
+                    int port = Vsd.port(MainActivity.this);
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("http://127.0.0.1:" + port + "/launch").openConnection();
+                    c.setConnectTimeout(1500);
+                    c.setReadTimeout(2500);
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setRequestProperty("x-token", token);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    String body = "{\"pkg\":\"com.google.android.apps.antigravity\",\"act\":\".mobile.MobileMainActivity\",\"i\":0,\"wm\":5}";
+                    c.getOutputStream().write(body.getBytes("UTF-8"));
+                    int code = c.getResponseCode();
+                    Log.i("AgZh", "launch->" + code);
+                } catch (Throwable t) {
+                    Log.e("AgZh", "launch", t);
                 } finally {
                     launching = false;
                 }
             }
-        });
+        }).start();
     }
 
     @Override protected void onPause() { super.onPause(); Log.i("AgZh", "lifecycle onPause page=" + renderedPage); }
@@ -150,15 +186,15 @@ public class MainActivity extends Activity {
             super.onBackPressed();
             return;
         }
-        snapExec.execute(new Runnable() { @Override public void run() {
+        new Thread(new Runnable() { @Override public void run() {
             ZhService zh = ZhService.get();
             if (zh == null) return;
-            if (renderedPage == PageAnalyzer.PAGE_SHEET || renderedPage == PageAnalyzer.PAGE_POPUP) {
-                if (!zh.clickByLabel("Close")) zh.backOnVirtualDisplay(MainActivity.this);
+            if (renderedPage == 6 || renderedPage == 7) {
+                if (!zh.clickByLabel("Close")) zh.back();
             } else {
-                zh.backOnVirtualDisplay(MainActivity.this);
+                zh.back();
             }
-        }});
+        }}).start();
     }
 
     @Override
@@ -166,18 +202,8 @@ public class MainActivity extends Activity {
         Log.i("AgZh", "lifecycle onDestroy");
         destroyed = true;
         h.removeCallbacksAndMessages(null);
-        replaceUnderBitmap(null);
         try { prepExec.shutdownNow(); } catch (Throwable ignored) {}
-        try { snapExec.shutdownNow(); } catch (Throwable ignored) {}
         super.onDestroy();
-    }
-
-    private void replaceUnderBitmap(Bitmap next) {
-        Bitmap old = underBitmap;
-        underBitmap = next;
-        if (old != null && old != next && !old.isRecycled()) {
-            old.recycle();
-        }
     }
 
     // ---------------- 轮询正版界面 ----------------
@@ -206,7 +232,7 @@ public class MainActivity extends Activity {
     }
 
     private void tick() {
-        final ZhService zh = ZhService.get();
+        ZhService zh = ZhService.get();
         if (zh == null) {
             prepAsync();
             if (Vsd.healthy(this) && Vsd.isAccessibilityEnabled(this)) kickA11yAsync();
@@ -217,35 +243,12 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        final long now = System.currentTimeMillis();
-        final long ev = zh.lastEventAt;
+        long now = System.currentTimeMillis();
+        long ev = zh.lastEventAt;
         if (ev <= lastSeenEvent && now - lastSnapshotAt < 2500) return;
-        if (snapPending) return;
-        snapPending = true;
         lastSnapshotAt = now;
         lastSeenEvent = ev;
-        snapExec.execute(new Runnable() {
-            @Override public void run() {
-                try {
-                    final Snap s = zh.snapshot();
-                    final String sig = s.hasTarget ? s.signature() : "";
-                    final int pg = s.hasTarget ? PageAnalyzer.detect(s) : -1;
-                    h.post(new Runnable() {
-                        @Override public void run() {
-                            if (destroyed) return;
-                            handleSnapshot(s, sig, pg, System.currentTimeMillis());
-                        }
-                    });
-                } catch (Throwable t) {
-                    Log.e("AgZh", "snapTick", t);
-                } finally {
-                    snapPending = false;
-                }
-            }
-        });
-    }
-
-    private void handleSnapshot(Snap s, String sig, int pg, long now) {
+        Snap s = zh.snapshot();
         if (!s.hasTarget) {
             if (noTargetSince == 0) noTargetSince = now;
             long missing = now - noTargetSince;
@@ -257,12 +260,14 @@ public class MainActivity extends Activity {
         noTargetSince = 0;
         lastTargetAt = now;
         if (composer != null && composer.hasFocus()) return; // 打字时不重建
-        if (pg == PageAnalyzer.PAGE_SHEET || pg == PageAnalyzer.PAGE_POPUP) {
+        String sig = s.signature();
+        int pg = detect(s);
+        if (pg == 6 || pg == 7) {
             if (!sig.equals(lastSig)) { lastSig = sig; render(s); }
             return;
         }
-        if (pg == PageAnalyzer.PAGE_CONVERSATION || pg >= PageAnalyzer.PAGE_SETTINGS) {
-            String key = PageAnalyzer.pageKey(s, pg);
+        if (pg == 3 || pg >= 4) {
+            String key = pageKey(s, pg);
             boolean needRender = false;
             if (key.equals(cacheKey)) {
                 if (!key.equals(renderedKey) || renderedVersion != cacheVersion) needRender = true;
@@ -282,26 +287,24 @@ public class MainActivity extends Activity {
         render(s);
     }
 
-    /** 正版当前屏上有壳缓存里没有的文字（比如流式新回复）时按尾部重叠合并进缓存。 */
+    /** 正版当前屏上有壳缓存里没有的文字（比如流式新回复）就追加进缓存。 */
     private boolean appendNewTexts(Snap s, int page) {
-        String key = PageAnalyzer.pageKey(s, page);
+        String key = pageKey(s, page);
         if (!key.equals(cacheKey)) return false;
-        String title = (page == PageAnalyzer.PAGE_CONVERSATION) ? key.substring(Math.min(2, key.length())) : "";
-        List<PageAnalyzer.BlockRow> cur = PageAnalyzer.extractBlocks(
-                s, page, PageAnalyzer.topLimit(s), PageAnalyzer.bottomLimit(s), title);
-        List<PrefetchCache.Block> window = new ArrayList<>(cur.size());
-        for (PageAnalyzer.BlockRow r : cur) {
-            window.add(new PrefetchCache.Block(r.kind, r.title, r.top));
-        }
+        String title = (page == 3) ? key.substring(Math.min(2, key.length())) : "";
+        List<Row> cur = extractBlocks(s, page, topLimit(s), bottomLimit(s), title);
+        Set<String> have = new HashSet<>();
         synchronized (cache) {
-            int before = cache.size();
-            List<PrefetchCache.Block> merged = PrefetchCache.mergePageWindow(cache, window);
-            if (merged.size() == before) return false;
-            cache.clear();
-            cache.addAll(merged);
-            cacheVersion++;
-            PrefetchCache.saveToFile(cacheFileFor(key), key, cache);
-            return true;
+            for (CBlock b : cache) have.add(b.raw);
+            boolean added = false;
+            for (Row r : cur) {
+                if (have.add(r.title)) {
+                    cache.add(new CBlock(r.kind, r.title, r.top));
+                    added = true;
+                }
+            }
+            if (added) { cacheVersion++; saveCache(key); }
+            return added;
         }
     }
 
@@ -310,35 +313,76 @@ public class MainActivity extends Activity {
     private java.io.File cacheFileFor(String key) {
         java.io.File dir = new java.io.File(getFilesDir(), "prefetch");
         if (!dir.exists()) dir.mkdirs();
-        String hash;
+        String h;
         try {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
             byte[] d = md.digest(key.getBytes("UTF-8"));
-            StringBuilder sb = new StringBuilder(32);
-            for (int i = 0; i < Math.min(16, d.length); i++) sb.append(String.format("%02x", d[i]));
-            hash = sb.toString();
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            h = sb.toString();
         } catch (Throwable t) {
-            hash = Integer.toHexString(key.hashCode());
+            h = Integer.toHexString(key.hashCode());
         }
-        return new java.io.File(dir, hash + ".txt");
+        return new java.io.File(dir, h + ".txt");
     }
 
     private void saveCache(String key) {
-        List<PrefetchCache.Block> copy;
-        synchronized (cache) {
-            copy = new ArrayList<>(cache);
+        try {
+            String k = key.replace("\n", " ");
+            StringBuilder sb = new StringBuilder();
+            sb.append("KEY\t").append(k).append('\n');
+            synchronized (cache) {
+                for (CBlock b : cache) {
+                    if (b.raw == null || b.raw.length() == 0 || b.raw.indexOf('\n') >= 0) continue;
+                    sb.append(b.kind).append('\t').append(b.top).append('\t').append(b.raw).append('\n');
+                }
+            }
+            java.io.File f = cacheFileFor(key);
+            java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
+            java.io.FileOutputStream os = new java.io.FileOutputStream(tmp);
+            os.write(sb.toString().getBytes("UTF-8"));
+            os.close();
+            if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f); }
+        } catch (Throwable t) {
+            Log.e("AgZh", "saveCache", t);
         }
-        PrefetchCache.saveToFile(cacheFileFor(key), key, copy);
     }
 
     private boolean loadCache(String key) {
-        List<PrefetchCache.Block> loaded = PrefetchCache.loadFromFile(cacheFileFor(key), key);
-        if (loaded == null || loaded.isEmpty()) return false;
-        synchronized (cache) {
-            cache.clear();
-            cache.addAll(loaded);
+        try {
+            java.io.File f = cacheFileFor(key);
+            if (!f.exists() || f.length() < 4) return false;
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+            String first = br.readLine();
+            if (first == null || !first.equals("KEY\t" + key.replace("\n", " "))) {
+                br.close();
+                return false;
+            }
+            List<CBlock> out = new ArrayList<>();
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\t", 3);
+                try {
+                    if (parts.length >= 3) {
+                        int kind = Integer.parseInt(parts[0]);
+                        int top = 0;
+                        try { top = Integer.parseInt(parts[1]); } catch (Throwable ignored) {}
+                        if (parts[2].length() > 0) out.add(new CBlock(kind, parts[2], top));
+                    } else if (parts.length == 2) {
+                        int kind = Integer.parseInt(parts[0]);
+                        if (parts[1].length() > 0) out.add(new CBlock(kind, parts[1], 0));
+                    }
+                } catch (Throwable ignored) {}
+            }
+            br.close();
+            if (out.isEmpty()) return false;
+            synchronized (cache) { cache.clear(); cache.addAll(out); }
+            return true;
+        } catch (Throwable t) {
+            Log.e("AgZh", "loadCache", t);
+            return false;
         }
-        return true;
     }
 
     private void showSetup() {
@@ -391,6 +435,7 @@ public class MainActivity extends Activity {
         });
         col.addView(b3);
         root.addView(col);
+        h.postDelayed(captureTask, 120);
     }
 
     private void showNoTarget() {
@@ -419,15 +464,15 @@ public class MainActivity extends Activity {
 
     private void render(Snap s) {
         int oldY = pageScroll != null ? pageScroll.getScrollY() : 0;
-        int page = PageAnalyzer.detect(s);
-        String key = (page == PageAnalyzer.PAGE_CONVERSATION || page >= PageAnalyzer.PAGE_SETTINGS)
-                ? PageAnalyzer.pageKey(s, page) : "";
+        int page = detect(s);
+        String key = (page == 3 || page >= 4) ? pageKey(s, page) : "";
         boolean same = (page == renderedPage)
-                && ((page != PageAnalyzer.PAGE_CONVERSATION && page < PageAnalyzer.PAGE_SETTINGS) || key.equals(renderedKey));
-        if ((page == PageAnalyzer.PAGE_SHEET || page == PageAnalyzer.PAGE_POPUP) && renderedPage != page) {
-            try { replaceUnderBitmap(snapshotRoot()); } catch (Throwable t) { Log.e("AgZh", "snapRoot", t); }
-        } else if (page != PageAnalyzer.PAGE_SHEET && page != PageAnalyzer.PAGE_POPUP) {
-            replaceUnderBitmap(null);
+                && ((page != 3 && page < 4) || key.equals(renderedKey));
+        if ((page == 6 || page == 7) && renderedPage != page) {
+            try { underBitmap = snapshotRoot(); } catch (Throwable t) { Log.e("AgZh", "snapRoot", t); }
+        }
+        if (page != 6 && page != 3) {
+            // 非对话页重新渲染前先释放底图，避免内存堆积
         }
         root.removeAllViews();
         composer = null;
@@ -435,11 +480,11 @@ public class MainActivity extends Activity {
         pageShown = page;
         Log.i("AgZh", "render page=" + page + " nodes=" + s.nodes.size() + " same=" + same + " y=" + oldY);
         try {
-            if (page == PageAnalyzer.PAGE_HOME) buildHome(s);
-            else if (page == PageAnalyzer.PAGE_NEW_RUN) buildNewRun(s);
-            else if (page == PageAnalyzer.PAGE_CONVERSATION) buildConversation(s);
-            else if (page == PageAnalyzer.PAGE_SHEET) buildSheet(s);
-            else if (page == PageAnalyzer.PAGE_POPUP) buildPopup(s);
+            if (page == 1) buildHome(s);
+            else if (page == 2) buildNewRun(s);
+            else if (page == 3) buildConversation(s);
+            else if (page == 6) buildSheet(s);
+            else if (page == 7) buildPopup(s);
             else buildGeneric(s);
         } catch (Throwable t) {
             Log.e("AgZh", "render", t);
@@ -453,18 +498,118 @@ public class MainActivity extends Activity {
             sc.post(new Runnable() {
                 @Override public void run() {
                     if (target > 0) sc.scrollTo(0, target);
-                    else if (target == -1 && page == PageAnalyzer.PAGE_CONVERSATION) sc.fullScroll(View.FOCUS_DOWN);
+                    else if (target == -1) sc.fullScroll(View.FOCUS_DOWN);
                 }
             });
         }
+        root.post(captureTask);
+    }
+
+    private int detect(Snap s) {
+        if (isPopup(s)) return 7;
+        if (sheetTop(s) >= 0) return 6;
+        if (s.findTextContaining("Ask anything, or start a run") != null) return 1;
+        if (s.findText("All devices") != null) return 1;
+        if (s.findText("What should we work on?") != null) return 2;
+        if (s.findDesc("Send prompt") != null && s.findDesc("Close") != null) return 2;
+        if (s.findText("Steer or ask") != null) return 3;
+        if (s.findDesc("Back") != null && s.findDesc("More options") != null) return 3;
+        if (s.findText("Settings") != null) return 4;
+        return 5;
+    }
+
+    // 虚拟屏 636x1400 中，顶栏 / 底栏的区域（按快照根节点比例换算）
+    private int topLimit(Snap s) {
+        Rect r = s.nodes.isEmpty() ? new Rect(0, 0, 636, 1400) : s.nodes.get(0).bounds;
+        return r.top + r.height() * 110 / 1400;
+    }
+    private int bottomLimit(Snap s) {
+        Rect r = s.nodes.isEmpty() ? new Rect(0, 0, 636, 1400) : s.nodes.get(0).bounds;
+        return r.top + r.height() * 1270 / 1400;
+    }
+
+    /** 节点是否在某个可滚动容器里面（滚上来的正文不能当标题）。 */
+    private boolean insideScrollable(Snap s, int idx) {
+        int cur = s.nodes.get(idx).parent;
+        while (cur >= 0) {
+            if (s.nodes.get(cur).scrollable) return true;
+            cur = s.nodes.get(cur).parent;
+        }
+        return false;
+    }
+
+    /** 当前页顶栏里的标题文字（排除滚动内容、时间戳等）；没有返回 null。 */
+    private String headerTitle(Snap s) {
+        int best = -1, bestTop = Integer.MAX_VALUE;
+        for (int i = 0; i < s.nodes.size(); i++) {
+            Snap.N n = s.nodes.get(i);
+            if (n.text == null || n.text.trim().length() == 0) continue;
+            if (n.bounds.top < 0 || n.bounds.bottom > 120) continue;
+            if (insideScrollable(s, i)) continue;
+            String t = n.text.trim();
+            if (t.equals("Steer or ask") || t.equals("引导或提问")) continue;
+            if (TIME_PAT.matcher(t).matches()) continue;
+            if (n.bounds.top < bestTop) { best = i; bestTop = n.bounds.top; }
+        }
+        return best >= 0 ? s.nodes.get(best).text.trim() : null;
+    }
+
+    /** 底部工作表（bottom sheet）顶部 y 坐标；不是 sheet 返回 -1。 */
+    private int sheetTop(Snap s) {
+        if (s.nodes.isEmpty()) return -1;
+        Rect rootR = s.nodes.get(0).bounds;
+        int W = rootR.width(), H = rootR.height();
+        if (W <= 0 || H <= 0) return -1;
+        for (Snap.N n : s.nodes) {
+            if (n.desc == null || n.desc.length() == 0) continue;
+            String d = n.desc.toLowerCase();
+            if (n.clickable && n.bounds.top <= rootR.top + 8
+                    && n.bounds.bottom < rootR.bottom - H / 10
+                    && n.bounds.width() >= W * 9 / 10
+                    && n.bounds.height() > H / 20
+                    && (d.contains("sheet") || d.contains("工作表"))) {
+                return n.bounds.bottom;
+            }
+        }
+        for (Snap.N n : s.nodes) {
+            if (n.desc == null || n.desc.length() == 0) continue;
+            String d = n.desc;
+            if (d.contains("拖动手柄") || d.toLowerCase().contains("drag handle")) {
+                int cur = n.parent, top = n.bounds.top;
+                while (cur >= 0) {
+                    Snap.N p = s.nodes.get(cur);
+                    if (p.bounds.top < n.bounds.top && p.bounds.width() >= W * 8 / 10) {
+                        top = p.bounds.top; break;
+                    }
+                    cur = p.parent;
+                }
+                return top;
+            }
+        }
+        return -1;
     }
 
     // ---------------- 预存（抓多屏） ----------------
 
+    private String pageKey(Snap s, int page) {
+        if (page == 3) {
+            String title = headerTitle(s);
+            if (title == null || title.length() == 0) title = "对话";
+            return "c:" + title;
+        }
+        if (page >= 4) {
+            if (s.findText("Settings") != null) return "g:Settings";
+            String t = headerTitle(s);
+            if (t != null && t.length() > 0) return "g:" + t;
+            return "g:" + page;
+        }
+        return "";
+    }
+
     private String contentSig(Snap t) {
         StringBuilder sb = new StringBuilder();
         for (Snap.N n : t.nodes) {
-            if (n.text != null && !n.text.isEmpty()) sb.append(n.text).append('|');
+            if (n.text != null && n.text.length() > 0) sb.append(n.text).append('|');
         }
         return sb.toString();
     }
@@ -482,11 +627,11 @@ public class MainActivity extends Activity {
             Log.i("AgZh", "prefetch hit local " + key);
             return;
         }
-        final int tLim = PageAnalyzer.topLimit(base), bLim = PageAnalyzer.bottomLimit(base);
-        final String title = (page == PageAnalyzer.PAGE_CONVERSATION) ? key.substring(Math.min(2, key.length())) : "";
-        snapExec.execute(new Runnable() {
+        final int tLim = topLimit(base), bLim = bottomLimit(base);
+        final String title = (page == 3) ? key.substring(Math.min(2, key.length())) : "";
+        new Thread(new Runnable() {
             @Override public void run() {
-                List<PrefetchCache.Block> out = new ArrayList<>();
+                List<CBlock> out = new ArrayList<>();
                 try {
                     ZhService z = ZhService.get();
                     if (z != null) {
@@ -500,6 +645,7 @@ public class MainActivity extends Activity {
                             if (!z.scrollBackward()) break;
                             Thread.sleep(220);
                         }
+                        Set<String> seen = new HashSet<>();
                         prev = "";
                         for (int p = 0; p < 16; p++) {
                             Snap t = z.snapshot();
@@ -507,27 +653,22 @@ public class MainActivity extends Activity {
                             String cs = contentSig(t);
                             if (cs.equals(prev)) break;
                             prev = cs;
-                            List<PageAnalyzer.BlockRow> rows = PageAnalyzer.extractBlocks(t, page, tLim, bLim, title);
-                            List<PrefetchCache.Block> window = new ArrayList<>(rows.size());
-                            for (PageAnalyzer.BlockRow r : rows) {
-                                window.add(new PrefetchCache.Block(r.kind, r.title, r.top));
+                            for (Row r : extractBlocks(t, page, tLim, bLim, title)) {
+                                if (seen.add(r.title)) out.add(new CBlock(r.kind, r.title, r.top));
                             }
-                            out = PrefetchCache.mergePageWindow(out, window);
                             if (!z.scrollForward()) break;
                             Thread.sleep(300);
                         }
-                        // 设置/列表页回到顶部；对话页保留在底部以维持实时流式回复与审批卡可见。
-                        if (page != PageAnalyzer.PAGE_CONVERSATION) {
-                            prev = "";
-                            for (int i = 0; i < 16; i++) {
-                                Snap t = z.snapshot();
-                                if (!t.hasTarget) break;
-                                String cs = contentSig(t);
-                                if (cs.equals(prev)) break;
-                                prev = cs;
-                                if (!z.scrollBackward()) break;
-                                Thread.sleep(220);
-                            }
+                        // 回到顶部
+                        prev = "";
+                        for (int i = 0; i < 16; i++) {
+                            Snap t = z.snapshot();
+                            if (!t.hasTarget) break;
+                            String cs = contentSig(t);
+                            if (cs.equals(prev)) break;
+                            prev = cs;
+                            if (!z.scrollBackward()) break;
+                            Thread.sleep(220);
                         }
                     }
                 } catch (Throwable e) {
@@ -550,7 +691,57 @@ public class MainActivity extends Activity {
                     });
                 }
             }
+        }).start();
+    }
+
+    private List<Row> extractBlocks(Snap s, int page, int tLim, int bLim, String title) {
+        List<Row> items = new ArrayList<>();
+        Set<Integer> handledOwner = new HashSet<>();
+        if (page == 3) {
+            int rootW = s.nodes.isEmpty() ? 636 : s.nodes.get(0).bounds.width();
+            for (int i = 0; i < s.nodes.size(); i++) {
+                Snap.N n = s.nodes.get(i);
+                String t = n.text;
+                if (t == null || t.length() == 0) continue;
+                if (n.bounds.top >= bLim || n.bounds.bottom <= 90) continue;
+                if (t.equals("Steer or ask") || t.equals("引导或提问")) continue;
+                if (t.equals(title)) continue;
+                int owner = s.clickOwner(i);
+                boolean userMsg = n.bounds.left >= rootW * 2 / 10
+                        && n.bounds.right >= rootW * 8 / 10;
+                int kind = userMsg ? 2 : (owner >= 0 ? 1 : 0);
+                items.add(new Row(kind, n.bounds.top, t, owner >= 0 ? "1" : ""));
+            }
+        } else {
+            for (int i = 0; i < s.nodes.size(); i++) {
+                Snap.N n = s.nodes.get(i);
+                if (n.bounds.top < tLim || n.bounds.bottom > bLim) continue;
+                int owner = s.clickOwner(i);
+                if (owner >= 0) {
+                    if (!handledOwner.add(owner)) continue;
+                    String label = null, value = null;
+                    for (int j = owner; j < s.nodes.size(); j++) {
+                        int cur = j; boolean inside = false;
+                        while (cur >= 0) { if (cur == owner) { inside = true; break; } cur = s.nodes.get(cur).parent; }
+                        if (!inside) break;
+                        Snap.N m = s.nodes.get(j);
+                        if (m.text != null && m.text.trim().length() > 0) {
+                            if (label == null) label = m.text.trim();
+                            else if (value == null) value = m.text.trim();
+                        }
+                    }
+                    if (label == null || label.length() == 0) continue;
+                    String raw = value != null ? label + "\u0001" + value : label;
+                    items.add(new Row(1, n.bounds.top, raw, ""));
+                } else if (n.text != null && n.text.length() > 0) {
+                    items.add(new Row(0, n.bounds.top, n.text, ""));
+                }
+            }
+        }
+        Collections.sort(items, new Comparator<Row>() {
+            @Override public int compare(Row a, Row b) { return a.top - b.top; }
         });
+        return items;
     }
 
     // ---------------- 首页 ----------------
@@ -616,9 +807,9 @@ public class MainActivity extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(4), dp(16), dp(90));
 
-        int tLim = PageAnalyzer.topLimit(s), bLim = PageAnalyzer.bottomLimit(s);
+        int tLim = topLimit(s), bLim = bottomLimit(s);
         List<Row> items = new ArrayList<>();
-        java.util.Set<Integer> handledOwner = new java.util.HashSet<>();
+        Set<Integer> handledOwner = new HashSet<>();
         for (int i = 0; i < s.nodes.size(); i++) {
             Snap.N n = s.nodes.get(i);
             if (n.text == null || n.text.length() == 0) continue;
@@ -635,7 +826,7 @@ public class MainActivity extends Activity {
                     int cur = j; boolean inside = false;
                     while (cur >= 0) { if (cur == owner) { inside = true; break; } cur = s.nodes.get(cur).parent; }
                     if (!inside) break;
-                    if (m.text != null && m.text.length() > 0 && !m.text.equals(title) && PageAnalyzer.TIME_PAT.matcher(m.text).matches()) {
+                    if (m.text != null && m.text.length() > 0 && !m.text.equals(title) && TIME_PAT.matcher(m.text).matches()) {
                         time = m.text; break;
                     }
                 }
@@ -742,8 +933,9 @@ public class MainActivity extends Activity {
         col.addView(new View(this), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        final String projRaw = PageAnalyzer.findCurrentProjectLabel(s);
-        String projZh = zh(projRaw);
+        String projRaw = "No project";
+        Snap.N pn = s.findText("No project");
+        String projZh = zh("No project");
 
         LinearLayout projRow = new LinearLayout(this);
         projRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -764,7 +956,7 @@ public class MainActivity extends Activity {
         ptlp.setMargins(dp(7), 0, dp(4), 0);
         proj.addView(pt, ptlp);
         proj.addView(icon(R.drawable.ic_dropdown, 0xFF8A8A8E, 16));
-        clickSmart(proj, projRaw);
+        clickSmart(proj, pn != null ? "No project" : "No project");
         projRow.addView(proj, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         col.addView(projRow, new LinearLayout.LayoutParams(
@@ -798,24 +990,13 @@ public class MainActivity extends Activity {
         composer.setMinLines(1);
         composer.setMaxLines(4);
         composer.setText(composerText);
-        composer.setSelection(composer.getText().length());
-        composer.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence c, int st, int a, int b) {}
-            @Override public void onTextChanged(CharSequence c, int st, int a, int b) {}
-            @Override public void afterTextChanged(Editable e) {
-                composerText = e == null ? "" : e.toString();
-            }
-        });
         card.addView(composer);
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setMinimumHeight(dp(48));
-        ImageView addBtn = icon(R.drawable.ic_add, INK, 24);
-        String addLabel = PageAnalyzer.findActionLabel(s, "Add", "Attach");
-        clickFirst(addBtn, addLabel, "Add", "Attach");
-        bar.addView(addBtn);
+        bar.addView(icon(R.drawable.ic_add, INK, 24));
 
         String modelDesc = null;
         Snap.N mn = s.findDescStarting("Model:");
@@ -862,15 +1043,9 @@ public class MainActivity extends Activity {
         mlp.setMargins(dp(10), 0, 0, 0);
         bar.addView(mpill, mlp);
         bar.addView(spacer());
-        ImageView permBtn = icon(R.drawable.ic_shield, 0xFF6E6E73, 22);
-        String permLabel = PageAnalyzer.findActionLabel(s, "Permission", "Approval", "Safety");
-        clickFirst(permBtn, permLabel, "Permissions", "Permission");
-        bar.addView(permBtn);
+        bar.addView(icon(R.drawable.ic_shield, 0xFF6E6E73, 22));
         bar.addView(space(dp(14)));
-        ImageView micBtn = icon(R.drawable.ic_mic, INK, 23);
-        String micLabel = PageAnalyzer.findActionLabel(s, "Voice", "Mic", "Dictation");
-        clickFirst(micBtn, micLabel, "Voice input", "Start voice");
-        bar.addView(micBtn);
+        bar.addView(icon(R.drawable.ic_mic, INK, 23));
         bar.addView(space(dp(12)));
         bar.addView(sendCircle());
         card.addView(bar);
@@ -888,7 +1063,7 @@ public class MainActivity extends Activity {
         composerText = "";
         composer.setText("");
         composer.clearFocus();
-        snapExec.execute(new Runnable() {
+        new Thread(new Runnable() {
             @Override public void run() {
                 ZhService zh = ZhService.get();
                 if (zh == null) return;
@@ -904,7 +1079,7 @@ public class MainActivity extends Activity {
                     lastSnapshotAt = 0;
                 }});
             }
-        });
+        }).start();
     }
 
     // ---------------- 对话页 ----------------
@@ -916,7 +1091,7 @@ public class MainActivity extends Activity {
         top.setPadding(dp(12), dp(4), dp(12), dp(4));
         top.addView(iconView(R.drawable.ic_back, INK, "Back"));
 
-        String title = PageAnalyzer.headerTitle(s);
+        String title = headerTitle(s);
         if (title == null || title.length() == 0) title = "对话";
         TextView tt = tv(zh(title), 17, INK, true);
         tt.setSingleLine(true);
@@ -935,8 +1110,8 @@ public class MainActivity extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(4), dp(16), dp(16));
 
-        String key = PageAnalyzer.pageKey(s, PageAnalyzer.PAGE_CONVERSATION);
-        List<PrefetchCache.Block> items;
+        String key = pageKey(s, 3);
+        List<CBlock> items;
         synchronized (cache) { items = new ArrayList<>(cache); }
         if (!key.equals(cacheKey)) {
             TextView ld = tv("正在预存对话内容…", 14, SUB, false);
@@ -944,19 +1119,15 @@ public class MainActivity extends Activity {
             list.addView(ld, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(120)));
         }
         String prev = null;
-        int prevKind = -1;
         boolean bullet = false;
-        for (PrefetchCache.Block it : items) {
+        for (CBlock it : items) {
             String raw = it.raw;
-            // 仅折叠相邻完全相同的块，保留跨轮次合法重复消息。
-            if (it.kind == prevKind && raw.equals(prev)) continue;
+            if (raw.equals(prev)) continue;
             prev = raw;
-            prevKind = it.kind;
             if (raw.equals("•")) { bullet = true; continue; }
-            // 用户消息永不翻译；Agent 正文仅翻译明确的 UI 状态/时间/审批模板，避免误伤代码与回复。
-            String shown = PageAnalyzer.shouldTranslateConversationText(it.kind, raw) ? zh(raw) : raw;
+            String shown = zh(raw);
             if (bullet) { shown = "•  " + shown; bullet = false; }
-            boolean small = PageAnalyzer.TIME_PAT.matcher(raw).matches()
+            boolean small = TIME_PAT.matcher(raw).matches()
                     || raw.startsWith("Worked for ") || raw.startsWith("Thought for ") || raw.equals("Thought");
             if (it.kind == 2) {
                 LinearLayout wrap = new LinearLayout(this);
@@ -1017,7 +1188,6 @@ public class MainActivity extends Activity {
         composer.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         composer.setMaxLines(4);
         composer.setText(composerText);
-        composer.setSelection(composer.getText().length());
         composer.setPadding(0, 0, 0, 0);
         composer.setIncludeFontPadding(false);
         composer.setMinHeight(dp(36));
@@ -1025,15 +1195,12 @@ public class MainActivity extends Activity {
         final ImageView mic = icon(R.drawable.ic_mic, INK, 22);
         click(mic, "Voice input");
         final ImageView send = sendCircle();
-        boolean initHas = composerText != null && composerText.trim().length() > 0;
-        mic.setVisibility(initHas ? View.GONE : View.VISIBLE);
-        send.setVisibility(initHas ? View.VISIBLE : View.GONE);
+        send.setVisibility(View.GONE);
         composer.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence c, int st, int a, int b) {}
-            @Override public void onTextChanged(CharSequence c, int st, int a, int b) {}
+            @Override public void beforeTextChanged(CharSequence c, int s, int a, int b) {}
+            @Override public void onTextChanged(CharSequence c, int s, int a, int b) {}
             @Override public void afterTextChanged(Editable e) {
-                composerText = e == null ? "" : e.toString();
-                boolean has = composerText.trim().length() > 0;
+                boolean has = e != null && e.toString().trim().length() > 0;
                 mic.setVisibility(has ? View.GONE : View.VISIBLE);
                 send.setVisibility(has ? View.VISIBLE : View.GONE);
             }
@@ -1045,6 +1212,12 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- 弹出式菜单 ----------------
+
+    private boolean isPopup(Snap s) {
+        if (s.nodes.isEmpty()) return false;
+        Rect r = s.nodes.get(0).bounds;
+        return r.width() > 60 && r.width() < 600 && r.height() > 60 && r.height() < 1300;
+    }
 
     private int iconForLabel(String raw) {
         if (raw == null) return R.drawable.ic_more;
@@ -1070,7 +1243,7 @@ public class MainActivity extends Activity {
     private void buildPopup(Snap s) {
         Rect rootR = s.nodes.get(0).bounds;
         FrameLayout frame = new FrameLayout(this);
-        if (underBitmap != null && !underBitmap.isRecycled()) {
+        if (underBitmap != null) {
             ImageView bg = new ImageView(this);
             bg.setImageBitmap(underBitmap);
             bg.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -1079,14 +1252,43 @@ public class MainActivity extends Activity {
         }
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                snapExec.execute(new Runnable() { @Override public void run() {
+                new Thread(new Runnable() { @Override public void run() {
                     ZhService zh = ZhService.get();
-                    if (zh != null) zh.backOnVirtualDisplay(MainActivity.this);
-                }});
+                    if (zh != null) zh.back();
+                }}).start();
             }
         });
 
-        List<PageAnalyzer.BlockRow> rows = PageAnalyzer.extractPopupRows(s);
+        List<Row> rows = new ArrayList<>();
+        for (int i = 0; i < s.nodes.size(); i++) {
+            Snap.N n = s.nodes.get(i);
+            if (!n.clickable) continue;
+            StringBuilder sb = new StringBuilder();
+            for (int j = i; j < s.nodes.size(); j++) {
+                int cur = j;
+                boolean inside = false;
+                while (cur >= 0) { if (cur == i) { inside = true; break; } cur = s.nodes.get(cur).parent; }
+                if (!inside) break;
+                Snap.N m = s.nodes.get(j);
+                if (m.text != null && m.text.trim().length() > 0) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(m.text.trim());
+                }
+            }
+            if (sb.length() == 0) continue;
+            Row r = new Row(1, n.bounds.top, sb.toString(), sb.toString());
+            r.bottom = n.bounds.bottom;
+            rows.add(r);
+        }
+        if (rows.isEmpty()) {
+            for (Snap.N n : s.nodes) {
+                if (n.text != null && n.text.trim().length() > 0)
+                    rows.add(new Row(0, n.bounds.top, n.text.trim(), n.text.trim()));
+            }
+        }
+        Collections.sort(rows, new Comparator<Row>() {
+            @Override public int compare(Row a, Row b) { return a.top - b.top; }
+        });
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -1097,7 +1299,7 @@ public class MainActivity extends Activity {
         card.setElevation(dp(10));
         card.setClipToOutline(true);
         int lastBottom = -1;
-        for (PageAnalyzer.BlockRow r : rows) {
+        for (Row r : rows) {
             if (lastBottom >= 0 && r.top - lastBottom > dp(6)) {
                 View dv = new View(this);
                 dv.setBackgroundColor(0xFFF0F0F0);
@@ -1121,8 +1323,7 @@ public class MainActivity extends Activity {
             }
             row.addView(tv(zh(r.label), 16, danger ? 0xFFD93025 : INK, false),
                     new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            // 使用单个真实子节点文本作为点击锚点，避免拼空格后的组合串无法命中。
-            clickFirst(row, r.clickAnchor, r.label);
+            click(row, r.label);
             card.addView(row, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
             lastBottom = r.bottom > r.top ? r.bottom : r.top + dp(48);
@@ -1130,11 +1331,10 @@ public class MainActivity extends Activity {
 
         int rw = root.getWidth() > 0 ? root.getWidth() : getResources().getDisplayMetrics().widthPixels;
         int rh = root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
-        float sx = rw / (float) Vsd.displayWidth();
-        float sy = rh / (float) Vsd.displayHeight();
-        int x = Math.max(0, Math.round(rootR.left * sx));
-        int y = Math.max(0, Math.round(rootR.top * sy));
-        int w = Math.max(dp(180), Math.min(rw - x, Math.round(rootR.width() * sx)));
+        float sx = rw / 636f, sy = rh / 1400f;
+        int x = Math.round(rootR.left * sx);
+        int y = Math.round(rootR.top * sy);
+        int w = Math.round(rootR.width() * sx);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(w, LinearLayout.LayoutParams.WRAP_CONTENT);
         clp.setMargins(x, y, 0, 0);
         frame.addView(card, clp);
@@ -1150,7 +1350,7 @@ public class MainActivity extends Activity {
         String title = null;
         if (s.findText("Settings") != null) title = "设置";
         if (title == null) {
-            String ht = PageAnalyzer.headerTitle(s);
+            String ht = headerTitle(s);
             if (ht != null && ht.length() > 0) title = zh(ht);
         }
         if (title == null) title = "页面";
@@ -1185,8 +1385,8 @@ public class MainActivity extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(6), dp(16), dp(30));
 
-        String key = PageAnalyzer.pageKey(s, PageAnalyzer.PAGE_GENERIC);
-        List<PrefetchCache.Block> items;
+        String key = pageKey(s, 5);
+        List<CBlock> items;
         synchronized (cache) { items = new ArrayList<>(cache); }
         if (!key.equals(cacheKey)) {
             TextView ld = tv("正在预存页面内容…", 14, SUB, false);
@@ -1196,7 +1396,7 @@ public class MainActivity extends Activity {
         String prev = null;
         LinearLayout card = null;
         int lastTop = Integer.MIN_VALUE;
-        for (PrefetchCache.Block it : items) {
+        for (CBlock it : items) {
             if (it.raw.equals(prev)) continue;
             prev = it.raw;
             if (it.kind == 1) {
@@ -1291,13 +1491,13 @@ public class MainActivity extends Activity {
     }
 
     private String sheetTitle(Snap s, int top) {
-        Rect rootR = s.nodes.isEmpty() ? new Rect(0, 0, Vsd.displayWidth(), Vsd.displayHeight()) : s.nodes.get(0).bounds;
+        Rect rootR = s.nodes.isEmpty() ? new Rect(0, 0, 636, 1400) : s.nodes.get(0).bounds;
         int best = -1, bestTop = Integer.MAX_VALUE;
         for (int i = 0; i < s.nodes.size(); i++) {
             Snap.N n = s.nodes.get(i);
             if (n.text == null || n.text.trim().length() == 0) continue;
             if (n.bounds.top < top || n.bounds.top > top + 190) continue;
-            if (PageAnalyzer.insideScrollable(s, i)) continue;
+            if (insideScrollable(s, i)) continue;
             if (Math.abs(n.bounds.centerX() - rootR.centerX()) > rootR.width() * 2 / 10) continue;
             if (n.bounds.top < bestTop) { best = i; bestTop = n.bounds.top; }
         }
@@ -1400,12 +1600,12 @@ public class MainActivity extends Activity {
     }
 
     private void buildSheet(Snap s) {
-        int top = PageAnalyzer.sheetTop(s);
-        Rect rootR = s.nodes.isEmpty() ? new Rect(0, 0, Vsd.displayWidth(), Vsd.displayHeight()) : s.nodes.get(0).bounds;
-        if (rootR.height() <= 0) rootR.set(0, 0, Vsd.displayWidth(), Vsd.displayHeight());
+        int top = sheetTop(s);
+        Rect rootR = s.nodes.isEmpty() ? new Rect(0, 0, 636, 1400) : s.nodes.get(0).bounds;
+        if (rootR.height() <= 0) rootR.set(0, 0, 636, 1400);
         FrameLayout frame = new FrameLayout(this);
         frame.setBackgroundColor(Color.WHITE);
-        if (underBitmap != null && !underBitmap.isRecycled()) {
+        if (underBitmap != null) {
             ImageView bg = new ImageView(this);
             bg.setImageBitmap(underBitmap);
             bg.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -1428,13 +1628,11 @@ public class MainActivity extends Activity {
         } else {
             scrim.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    snapExec.execute(new Runnable() { @Override public void run() {
+                    new Thread(new Runnable() { @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh == null) return;
-                        if (!zh.clickByLabel("Close") && !zh.clickByLabel("Back")) {
-                            zh.backOnVirtualDisplay(MainActivity.this);
-                        }
-                    }});
+                        if (!zh.clickByLabel("Close")) zh.clickByLabel("Back");
+                    }}).start();
                 }
             });
         }
@@ -1549,7 +1747,7 @@ public class MainActivity extends Activity {
 
         int screenH = root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
         float frac = (top - rootR.top) / (float) rootR.height();
-        int sheetH = Math.max(dp(140), Math.round(screenH * (1f - Math.max(0.05f, Math.min(0.85f, frac)))));
+        int sheetH = Math.max(dp(140), Math.round(dp(800) * (1f - frac)));
         if (sheetH > screenH) sheetH = screenH;
         FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, sheetH);
@@ -1661,25 +1859,12 @@ public class MainActivity extends Activity {
     private void click(View v, final String label) {
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
+                new Thread(new Runnable() {
                     @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh != null) zh.clickByLabel(label);
                     }
-                });
-            }
-        });
-    }
-
-    private void clickFirst(View v, final String... labels) {
-        v.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
-                    @Override public void run() {
-                        ZhService zh = ZhService.get();
-                        if (zh != null) zh.clickFirstMatching(labels);
-                    }
-                });
+                }).start();
             }
         });
     }
@@ -1688,12 +1873,12 @@ public class MainActivity extends Activity {
     private void clickSmart(View v, final String label) {
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
+                new Thread(new Runnable() {
                     @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh != null) zh.clickLabelWithScroll(label);
                     }
-                });
+                }).start();
             }
         });
     }
