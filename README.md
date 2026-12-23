@@ -38,7 +38,7 @@
 
 ## 需要什么
 
-- Android 手机（`minSdk 26`；**只在 OnePlus PLF110 / Android 16 上实测过**，其他机型未验证）
+- Android 手机（`minSdk 26`；**只在 OnePlus / Android 17 上实测过**，其他机型/系统版本未验证）
 - 已安装并登录的正版 **Antigravity** App（`com.google.android.apps.antigravity`）
 - 已安装并激活的 **Shizuku**（https://shizuku.rikka.app/）
   - 没有 root 时，每次手机重启后都要在 Shizuku App 里用「无线调试」或电脑 ADB 重新激活一次。
