@@ -62,32 +62,37 @@
 - 没有账号、没有遥测、没有上传。本地预存缓存只写在 App 私有目录。
 - 壳每天首次启动的流程需要人工点一次授权，这是 Shizuku 的设计，不是壳绕不过去。
 
-## 已知问题
+## 已知问题与 v0.2.0 修复进展
 
-- **右上角「…」菜单**：点开后再点其中某些项，偶尔会直接退出；还没定位到原因。
+- **已修复（v0.2.0，待真机复验）**：定位并修复「右上角「…」菜单点选或关闭时壳退出」的根因（物理主屏误触发 `GLOBAL_ACTION_BACK`、未按聚焦/层级选顶层窗口、弹出菜单空格拼串导致点击失配）。
+- **已修复（v0.2.0）**：移除公开调试广播后门与自动全屏截图落盘；隔离 `/data/local/tmp/agzh-vsd` 权限并改用仅放行 `127.0.0.1` 的 `network_security_config.xml`；修复节点 Use-After-Recycle、多行缓存丢失、重复消息吞没、模板规则劫持与用户消息/代码误译。
 - 模型思考强度子菜单、部分设置页/空状态页只做了基础对齐，样式仍在调整。
 - 原版更新后，控件树或文案可能变化，个别页面会暂时失效。
-- 只测了竖屏 636×1400 虚拟屏；横屏/平板没测。
-- 除 OnePlus Android 16 外的机型未验证，权限弹窗和虚拟屏行为可能不同。
+- 除 OnePlus Android 16 外的机型及 Android 17 实机行为尚待验证。
 
-## 从源码构建
+## 从源码构建与测试
 
-不需要 Gradle，`tools/build.sh` 用 Android SDK build-tools + JDK 17 直接编译（已实测）。
+不需要 Gradle，支持 Windows / Linux / macOS：
 
-需要：
-- JDK 17（`javac` 在 PATH 中）
-- Android SDK：`platforms/android-34/android.jar` 和 build-tools（含 `aapt2`、`d8`、`zipalign`、`apksigner`）
-- Python 3（打包 dex 用）
+```bash
+# 1. 校验词库并运行纯 JVM 单元测试
+python3 tools/run_tests.py
+
+# 2. 跨平台构建与签名验证（Windows 用 python）
+python3 tools/build.py --auto-debug-keystore
+# 产物：build/antigravity-zh.apk
+```
+
+Linux/macOS 也仍可继续使用 `tools/build.sh`：
 
 ```bash
 export ANDROID_SDK_ROOT=/path/to/android-sdk
 # 可选：export BUILD_TOOLS_VERSION=34.0.0
 bash tools/build.sh
-# 产物：build/antigravity-zh.apk
 ```
 
 签名：
-- 默认用 `~/.android/debug.keystore`（`androiddebugkey`，密码 `android`；不存在会提示生成命令）。
+- 默认用 `~/.android/debug.keystore`（`androiddebugkey`，密码 `android`；`build.py --auto-debug-keystore` 可在缺失时自动生成）。
 - 也可以给 `SIGN_KEY` / `SIGN_CERT`（PEM 文件）让脚本用 `apksigner` 签：
 
 ```bash
@@ -98,15 +103,18 @@ SIGN_KEY=/path/to/key.pk8 SIGN_CERT=/path/to/cert.pem bash tools/build.sh
 
 ```
 AndroidManifest.xml
-src/com/dsh/agzh/       壳代码（MainActivity、ZhService、Vsd、Snap、Dict、SparkView）
-res/                    界面资源（含取自原版的图标）
+src/com/dsh/agzh/       壳代码（MainActivity、ZhService、Vsd、Snap、Dict、SparkView、
+                        PageAnalyzer、PrefetchCache、A11ySettingsHelper）
+res/                    界面资源与网络安全配置（network_security_config.xml）
 assets/
-  dict.json             英文→中文词条
+  dict.json             英文→中文词条（1,645 条，含 printf 模板与 ICU 复数）
   fonts/                Noto Sans SC（OFL）
   vsd/vs-daemon.dex     虚拟屏守护（app_process 运行）
-libs/                   Shizuku API 13.1.5（MIT，官方 jar）
-tools/build.sh          无 Gradle 构建脚本
-docs/screenshots/       截图
+libs/                   Shizuku API 13.1.5（MIT，官方 jar，已核验 SHA-256）
+tests/                  纯 JVM 单元测试与最小 Android stub
+tools/                  build.py / build.sh / validate_dict.py / run_tests.py
+docs/                   截图与审计升级说明（AUDIT_AND_UPGRADE_v0.2.0.md）
+CHANGELOG.md            版本变更记录
 ```
 
 ## 免责声明
