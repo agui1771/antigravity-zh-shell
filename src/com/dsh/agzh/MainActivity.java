@@ -64,8 +64,10 @@ public class MainActivity extends Activity {
     private long lastSeenEvent = 0;
     private final ExecutorService prepExec = Executors.newSingleThreadExecutor();
     private final ExecutorService snapExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService actionExec = Executors.newSingleThreadExecutor();
     private volatile boolean prepPending = false;
     private volatile boolean snapPending = false;
+    private volatile int prefetchGen = 0;
     private long lastPrep = 0;
     private long lastKick = 0;
     private String setupShownHint = "";
@@ -150,7 +152,8 @@ public class MainActivity extends Activity {
             super.onBackPressed();
             return;
         }
-        snapExec.execute(new Runnable() { @Override public void run() {
+        prefetchGen++;
+        actionExec.execute(new Runnable() { @Override public void run() {
             ZhService zh = ZhService.get();
             if (zh == null) return;
             if (renderedPage == PageAnalyzer.PAGE_SHEET || renderedPage == PageAnalyzer.PAGE_POPUP) {
@@ -169,6 +172,7 @@ public class MainActivity extends Activity {
         replaceUnderBitmap(null);
         try { prepExec.shutdownNow(); } catch (Throwable ignored) {}
         try { snapExec.shutdownNow(); } catch (Throwable ignored) {}
+        try { actionExec.shutdownNow(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
 
@@ -363,6 +367,7 @@ public class MainActivity extends Activity {
         b1.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 lastPrep = 0; lastLaunch = 0; setupShownHint = "";
+                Vsd.resetPermissionRequest();
                 prepAsync();
             }
         });
@@ -484,6 +489,7 @@ public class MainActivity extends Activity {
         }
         final int tLim = PageAnalyzer.topLimit(base), bLim = PageAnalyzer.bottomLimit(base);
         final String title = (page == PageAnalyzer.PAGE_CONVERSATION) ? key.substring(Math.min(2, key.length())) : "";
+        final int myGen = ++prefetchGen;
         snapExec.execute(new Runnable() {
             @Override public void run() {
                 List<PrefetchCache.Block> out = new ArrayList<>();
@@ -491,7 +497,7 @@ public class MainActivity extends Activity {
                     ZhService z = ZhService.get();
                     if (z != null) {
                         String prev = "";
-                        for (int i = 0; i < 16; i++) {
+                        for (int i = 0; i < 16 && myGen == prefetchGen && !destroyed; i++) {
                             Snap t = z.snapshot();
                             if (!t.hasTarget) break;
                             String cs = contentSig(t);
@@ -501,7 +507,7 @@ public class MainActivity extends Activity {
                             Thread.sleep(220);
                         }
                         prev = "";
-                        for (int p = 0; p < 16; p++) {
+                        for (int p = 0; p < 16 && myGen == prefetchGen && !destroyed; p++) {
                             Snap t = z.snapshot();
                             if (!t.hasTarget) break;
                             String cs = contentSig(t);
@@ -517,9 +523,9 @@ public class MainActivity extends Activity {
                             Thread.sleep(300);
                         }
                         // 设置/列表页回到顶部；对话页保留在底部以维持实时流式回复与审批卡可见。
-                        if (page != PageAnalyzer.PAGE_CONVERSATION) {
+                        if (page != PageAnalyzer.PAGE_CONVERSATION && myGen == prefetchGen && !destroyed) {
                             prev = "";
-                            for (int i = 0; i < 16; i++) {
+                            for (int i = 0; i < 16 && myGen == prefetchGen && !destroyed; i++) {
                                 Snap t = z.snapshot();
                                 if (!t.hasTarget) break;
                                 String cs = contentSig(t);
@@ -533,12 +539,14 @@ public class MainActivity extends Activity {
                 } catch (Throwable e) {
                     Log.e("AgZh", "prefetch", e);
                 } finally {
-                    synchronized (cache) {
-                        cache.clear();
-                        cache.addAll(out);
+                    if (myGen == prefetchGen) {
+                        synchronized (cache) {
+                            cache.clear();
+                            cache.addAll(out);
+                        }
+                        cacheKey = key;
+                        saveCache(key);
                     }
-                    cacheKey = key;
-                    saveCache(key);
                     prefetching = false;
                     h.post(new Runnable() {
                         @Override public void run() {
@@ -565,10 +573,29 @@ public class MainActivity extends Activity {
         top.addView(logo, new LinearLayout.LayoutParams(dp(34), dp(34)));
         top.addView(spacer());
 
-        TextView chip = tv(zh("All devices") + "  ⌄", 15, INK, true);
-        chip.setPadding(dp(14), dp(7), dp(12), dp(7));
+        String homeDev = PageAnalyzer.findHomeDeviceLabel(s);
+        String devDisplay = "All devices".equals(homeDev) ? zh("All devices") : homeDev;
+        LinearLayout chip = new LinearLayout(this);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(dp(12), dp(7), dp(12), dp(7));
         chip.setBackground(round(PILL, 999));
-        click(chip, "All devices");
+        if (!"All devices".equals(homeDev)) {
+            View dot = new View(this);
+            GradientDrawable dbg = new GradientDrawable();
+            dbg.setShape(GradientDrawable.OVAL);
+            dbg.setColor(0xFF1E8E3E);
+            dot.setBackground(dbg);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(8), dp(8));
+            dlp.setMargins(0, 0, dp(6), 0);
+            chip.addView(dot, dlp);
+        }
+        TextView chipTv = tv(devDisplay + "  ⌄", 15, INK, true);
+        chipTv.setSingleLine(true);
+        chipTv.setEllipsize(TextUtils.TruncateAt.END);
+        chipTv.setMaxWidth(dp(170));
+        chip.addView(chipTv);
+        click(chip, homeDev);
         top.addView(chip);
         top.addView(space(dp(8)));
         top.addView(iconView(R.drawable.gs_filter_list_vd_theme_24, INK, "View options"));
@@ -605,7 +632,7 @@ public class MainActivity extends Activity {
             center.addView(nb, nblp);
             root.addView(center, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-            addHomeBottom();
+            addHomeBottom(s);
             return;
         }
 
@@ -671,18 +698,24 @@ public class MainActivity extends Activity {
         scroll.addView(list, new FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        addHomeBottom();
+        addHomeBottom(s);
     }
 
-    private void addHomeBottom() {
+    private void addHomeBottom(Snap s) {
+        String rawBtn = PageAnalyzer.findHomeNewButtonLabel(s);
+        String shownBtn = rawBtn.startsWith("New on ")
+                ? "在 " + rawBtn.substring(7).trim() + " 上新建对话"
+                : zh(rawBtn);
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setGravity(Gravity.CENTER_VERTICAL);
         bottom.setPadding(dp(16), dp(6), dp(16), dp(20));
-        TextView ask = tv("＋  " + zh("Ask anything, or start a run"), 15, SUB, false);
+        TextView ask = tv("＋  " + shownBtn, 15, SUB, false);
+        ask.setSingleLine(true);
+        ask.setEllipsize(TextUtils.TruncateAt.END);
         ask.setPadding(dp(18), dp(13), dp(14), dp(13));
         ask.setBackground(outline(999));
-        click(ask, "Ask anything, or start a run");
+        clickFirst(ask, rawBtn, "Ask anything, or start a run", "New on ");
         bottom.addView(ask, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         bottom.addView(space(dp(10)));
         bottom.addView(iconView(R.drawable.gs_search_vd_theme_24, INK, "Search"));
@@ -709,7 +742,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         col.addView(new View(this), new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(206)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(100)));
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.antigravity_icon);
@@ -742,12 +775,39 @@ public class MainActivity extends Activity {
         col.addView(new View(this), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        final String devRaw = PageAnalyzer.findNewRunDeviceLabel(s);
         final String projRaw = PageAnalyzer.findCurrentProjectLabel(s);
         String projZh = zh(projRaw);
 
         LinearLayout projRow = new LinearLayout(this);
         projRow.setOrientation(LinearLayout.HORIZONTAL);
+        projRow.setGravity(Gravity.CENTER_VERTICAL);
         projRow.setPadding(dp(17), 0, dp(17), dp(12));
+        if (devRaw != null && !devRaw.equals(projRaw)) {
+            LinearLayout devPill = new LinearLayout(this);
+            devPill.setOrientation(LinearLayout.HORIZONTAL);
+            devPill.setGravity(Gravity.CENTER_VERTICAL);
+            devPill.setPadding(dp(12), dp(8), dp(10), dp(8));
+            GradientDrawable dbg = new GradientDrawable();
+            dbg.setColor(Color.WHITE);
+            dbg.setCornerRadius(dp(999));
+            dbg.setStroke(dp(1), 0xFFE9E9EC);
+            devPill.setBackground(dbg);
+            TextView dt = tv(devRaw, 15, 0xFF55555A, false);
+            dt.setSingleLine(true);
+            dt.setEllipsize(TextUtils.TruncateAt.END);
+            dt.setMaxWidth(dp(140));
+            LinearLayout.LayoutParams dtlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            dtlp.setMargins(0, 0, dp(4), 0);
+            devPill.addView(dt, dtlp);
+            devPill.addView(icon(R.drawable.ic_dropdown, 0xFF8A8A8E, 16));
+            clickSmart(devPill, devRaw);
+            LinearLayout.LayoutParams dplp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            dplp.setMargins(0, 0, dp(10), 0);
+            projRow.addView(devPill, dplp);
+        }
         LinearLayout proj = new LinearLayout(this);
         proj.setOrientation(LinearLayout.HORIZONTAL);
         proj.setGravity(Gravity.CENTER_VERTICAL);
@@ -758,7 +818,10 @@ public class MainActivity extends Activity {
         pbg.setStroke(dp(1), 0xFFE9E9EC);
         proj.setBackground(pbg);
         proj.addView(icon(R.drawable.ic_add, 0xFF6B6B70, 18));
-        TextView pt = tv(projZh, 16, 0xFF55555A, false);
+        TextView pt = tv(projZh, 15, 0xFF55555A, false);
+        pt.setSingleLine(true);
+        pt.setEllipsize(TextUtils.TruncateAt.END);
+        pt.setMaxWidth(dp(160));
         LinearLayout.LayoutParams ptlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         ptlp.setMargins(dp(7), 0, dp(4), 0);
@@ -786,7 +849,7 @@ public class MainActivity extends Activity {
         composer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17); composer.setTypeface(baseTypeface);
         composer.setTextColor(INK);
         composer.setHintTextColor(0xFF9A9AA0);
-        composer.setHint("问点什么…");
+        composer.setHint("描述任务或提问");
         composer.setBackground(null);
         composer.setPadding(0, 0, 0, 0);
         composer.setIncludeFontPadding(false);
@@ -888,7 +951,8 @@ public class MainActivity extends Activity {
         composerText = "";
         composer.setText("");
         composer.clearFocus();
-        snapExec.execute(new Runnable() {
+        prefetchGen++;
+        actionExec.execute(new Runnable() {
             @Override public void run() {
                 ZhService zh = ZhService.get();
                 if (zh == null) return;
@@ -1079,7 +1143,8 @@ public class MainActivity extends Activity {
         }
         frame.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                snapExec.execute(new Runnable() { @Override public void run() {
+                prefetchGen++;
+                actionExec.execute(new Runnable() { @Override public void run() {
                     ZhService zh = ZhService.get();
                     if (zh != null) zh.backOnVirtualDisplay(MainActivity.this);
                 }});
@@ -1428,7 +1493,8 @@ public class MainActivity extends Activity {
         } else {
             scrim.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    snapExec.execute(new Runnable() { @Override public void run() {
+                    prefetchGen++;
+                    actionExec.execute(new Runnable() { @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh == null) return;
                         if (!zh.clickByLabel("Close") && !zh.clickByLabel("Back")) {
@@ -1661,7 +1727,8 @@ public class MainActivity extends Activity {
     private void click(View v, final String label) {
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
+                prefetchGen++;
+                actionExec.execute(new Runnable() {
                     @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh != null) zh.clickByLabel(label);
@@ -1674,7 +1741,8 @@ public class MainActivity extends Activity {
     private void clickFirst(View v, final String... labels) {
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
+                prefetchGen++;
+                actionExec.execute(new Runnable() {
                     @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh != null) zh.clickFirstMatching(labels);
@@ -1688,7 +1756,8 @@ public class MainActivity extends Activity {
     private void clickSmart(View v, final String label) {
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
-                snapExec.execute(new Runnable() {
+                prefetchGen++;
+                actionExec.execute(new Runnable() {
                     @Override public void run() {
                         ZhService zh = ZhService.get();
                         if (zh != null) zh.clickLabelWithScroll(label);
