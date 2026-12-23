@@ -3,11 +3,7 @@ package com.dsh.agzh;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
-import android.graphics.Rect;
 import android.graphics.Path;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,7 +18,11 @@ import java.util.List;
 
 /**
  * 中文壳的无障碍桥：读虚拟屏上正版的节点树，并把壳的操作映射成正版上的点击/输入/滚动。
- * 不画任何悬浮层。
+ * v0.2.0 安全与稳定性加固：
+ *  - 移除无权限保护的全局调试广播与外部存储转储
+ *  - 修复 findLabel/findEditable/findScrollable 的 Use-After-Recycle 缺陷
+ *  - 优先选取目标包最顶层/聚焦窗口（解决弹出菜单错读底层主窗口）
+ *  - 返回操作仅作用于虚拟屏，绝不误触发物理主屏 MainActivity 退出
  */
 public class ZhService extends AccessibilityService {
     private static final String TAG = "AgZh";
@@ -38,60 +38,28 @@ public class ZhService extends AccessibilityService {
             AccessibilityServiceInfo info = getServiceInfo();
             if (info != null) {
                 info.eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                        | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
+                        | AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                        | AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                        | AccessibilityEvent.TYPE_VIEW_SCROLLED;
                 info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC;
-                info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
-                info.notificationTimeout = 50;
+                info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                info.notificationTimeout = 40;
                 if (info.packageNames == null || info.packageNames.length == 0) {
                     info.packageNames = new String[]{TARGET};
                 }
                 setServiceInfo(info);
             }
-        } catch (Throwable t) { Log.e(TAG, "setServiceInfo", t); }
-        try {
-            IntentFilter f = new IntentFilter("com.dsh.agzh.DEBUG");
-            if (Build.VERSION.SDK_INT >= 33) registerReceiver(debugReceiver, f, Context.RECEIVER_EXPORTED);
-            else registerReceiver(debugReceiver, f);
-        } catch (Throwable t) { Log.e(TAG, "registerReceiver", t); }
-    }
-
-    /** 调试用：am broadcast -a com.dsh.agzh.DEBUG --es name send --es q 文字 */
-    private final BroadcastReceiver debugReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context ctx, Intent it) {
-            final String name = it.getStringExtra("name");
-            final String q = it.getStringExtra("q");
-            final int x = it.getIntExtra("x", -1);
-            final int y = it.getIntExtra("y", -1);
-            final int disp = it.getIntExtra("display", 5);
-            new Thread(new Runnable() { @Override public void run() {
-                if ("send".equals(name) && q != null) {
-                    boolean ok1 = setText(q);
-                    try { Thread.sleep(250); } catch (Exception ignored) {}
-                    boolean ok2 = false;
-                    for (int i = 0; i < 8; i++) {
-                        if (clickByLabel("Send prompt")) { ok2 = true; break; }
-                        try { Thread.sleep(150); } catch (Exception ignored) {}
-                    }
-                    Log.i(TAG, "debug send setText=" + ok1 + " click=" + ok2);
-                } else if ("click".equals(name) && q != null) {
-                    clickByLabel(q);
-                } else if ("clicksmart".equals(name) && q != null) {
-                    clickLabelWithScroll(q);
-                } else if ("back".equals(name)) {
-                    back();
-                } else if ("scroll".equals(name)) {
-                    if ("up".equals(q)) scrollBackward(); else scrollForward();
-                } else if ("dump".equals(name)) {
-                    dumpAll();
-                } else if ("tap".equals(name) && x >= 0 && y >= 0) {
-                    tapDisplay(x, y, disp);
-                }
-            }}).start();
+        } catch (Throwable t) {
+            Log.e(TAG, "setServiceInfo", t);
         }
-    };
+    }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) return;
+        CharSequence pkg = event.getPackageName();
+        if (pkg != null && !TARGET.contentEquals(pkg)) return;
         lastEventAt = System.currentTimeMillis();
     }
 
@@ -104,10 +72,13 @@ public class ZhService extends AccessibilityService {
         super.onDestroy();
     }
 
-    public static ZhService get() { return INSTANCE; }
+    public static ZhService get() {
+        return INSTANCE;
+    }
 
     /** 在指定虚拟屏上点一下（手势注入）。 */
     public boolean tapDisplay(int x, int y, int displayId) {
+        if (displayId <= 0) return false;
         try {
             Path p = new Path();
             p.moveTo(x, y);
@@ -123,97 +94,12 @@ public class ZhService extends AccessibilityService {
         }
     }
 
-    /** 调试：把所有屏、所有窗口的树，连同窗口信息写进 app 外部文件。 */
-    private void dumpAll() {
-        StringBuilder sb = new StringBuilder();
-        try {
-            List<AccessibilityWindowInfo> wins = allWindows();
-            sb.append("windows=").append(wins.size()).append("\n");
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                SparseArray<List<AccessibilityWindowInfo>> dm = getWindowsOnAllDisplays();
-                if (dm != null) for (int i = 0; i < dm.size(); i++) {
-                    List<AccessibilityWindowInfo> l = dm.valueAt(i);
-                    sb.append("  displayKey=").append(dm.keyAt(i)).append(" count=")
-                      .append(l == null ? -1 : l.size());
-                    if (l != null) for (AccessibilityWindowInfo x : l) sb.append(" [").append(x.getId()).append("/").append(x.getType()).append("/").append(x.getLayer()).append("]");
-                    sb.append("\n");
-                }
-            }
-            try {
-                AccessibilityNodeInfo ar = getRootInActiveWindow();
-                sb.append("activeRootPkg=").append(ar == null ? "null" : ar.getPackageName()).append("\n");
-                if (ar != null) try { ar.recycle(); } catch (Throwable ignored) {}
-                List<AccessibilityWindowInfo> cur = getWindows();
-                sb.append("getWindows=").append(cur == null ? "null" : cur.size()).append("\n");
-                if (cur != null) for (AccessibilityWindowInfo cw : cur) {
-                    Rect cb = new Rect(); cw.getBoundsInScreen(cb);
-                    sb.append("  cur id=").append(cw.getId()).append(" type=").append(cw.getType())
-                      .append(" bounds=").append(cb.toShortString()).append(" title=").append(cw.getTitle()).append("\n");
-                }
-            } catch (Throwable t) { sb.append("diagErr ").append(t).append("\n"); }
-            for (AccessibilityWindowInfo w : wins) {
-                Rect wb = new Rect();
-                w.getBoundsInScreen(wb);
-                sb.append("== WIN type=").append(w.getType())
-                  .append(" id=").append(w.getId())
-                  .append(" layer=").append(w.getLayer())
-                  .append(" bounds=").append(wb.toShortString())
-                  .append(" active=").append(w.isActive())
-                  .append(" focused=").append(w.isFocused())
-                  .append(" title=").append(w.getTitle()).append("\n");
-                AccessibilityNodeInfo r = null;
-                try { r = w.getRoot(); } catch (Throwable ignored) {}
-                if (r == null) { sb.append("   (no root)\n"); continue; }
-                CharSequence p = r.getPackageName();
-                sb.append("   pkg=").append(p).append("\n");
-                if (p != null && TARGET.contentEquals(p)) walkDump(r, sb, 0);
-                try { r.recycle(); } catch (Throwable ignored) {}
-            }
-        } catch (Throwable t) {
-            sb.append("ERR ").append(t).append("\n");
-        }
-        try {
-            java.io.File dir = getExternalFilesDir(null);
-            java.io.File f = new java.io.File(dir, "snapdump.txt");
-            java.io.FileOutputStream os = new java.io.FileOutputStream(f);
-            os.write(sb.toString().getBytes("UTF-8"));
-            os.close();
-            Log.i(TAG, "dump -> " + f);
-        } catch (Throwable t) {
-            Log.e(TAG, "dump", t);
-        }
-    }
-
-    private void walkDump(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
-        if (n == null || depth > 80) return;
-        for (int i = 0; i < depth; i++) sb.append("  ");
-        Rect r = new Rect();
-        n.getBoundsInScreen(r);
-        sb.append(r.toShortString())
-          .append(" ").append(n.getClassName())
-          .append(n.isClickable() ? " C" : "")
-          .append(n.isChecked() ? " K" : "")
-          .append(n.isScrollable() ? " S" : "")
-          .append(n.isEditable() ? " E" : "")
-          .append(" text=").append(n.getText())
-          .append(" desc=").append(n.getContentDescription())
-          .append("\n");
-        int cnt = 0;
-        try { cnt = n.getChildCount(); } catch (Throwable ignored) {}
-        for (int i = 0; i < cnt; i++) {
-            AccessibilityNodeInfo c = null;
-            try { c = n.getChild(i); walkDump(c, sb, depth + 1); }
-            catch (Throwable ignored) {}
-            finally { if (c != null) try { c.recycle(); } catch (Throwable ignored) {} }
-        }
-    }
-
     // ---------------- 读 ----------------
 
     private List<AccessibilityWindowInfo> allWindows() {
         List<AccessibilityWindowInfo> out = new ArrayList<>();
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
+            if (Build.VERSION.SDK_INT >= 33) {
                 SparseArray<List<AccessibilityWindowInfo>> m = getWindowsOnAllDisplays();
                 if (m != null) {
                     for (int i = 0; i < m.size(); i++) {
@@ -232,20 +118,76 @@ public class ZhService extends AccessibilityService {
         return out;
     }
 
-    private AccessibilityNodeInfo findTargetRoot() {
+    private static final class TargetWindow {
+        final AccessibilityNodeInfo root;
+        final int displayId;
+
+        TargetWindow(AccessibilityNodeInfo root, int displayId) {
+            this.root = root;
+            this.displayId = displayId;
+        }
+    }
+
+    private int windowDisplayId(AccessibilityWindowInfo w) {
+        if (w == null) return -1;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try { return w.getDisplayId(); } catch (Throwable ignored) {}
+        }
+        return -1;
+    }
+
+    private TargetWindow findTargetWindow() {
+        AccessibilityNodeInfo bestRoot = null;
+        int bestDisplayId = -1;
+        int bestScore = Integer.MIN_VALUE;
         try {
             List<AccessibilityWindowInfo> wins = allWindows();
-            if (wins == null) return null;
             for (AccessibilityWindowInfo w : wins) {
                 AccessibilityNodeInfo r = null;
                 try { r = w.getRoot(); } catch (Throwable ignored) {}
                 if (r == null) continue;
-                CharSequence p = r.getPackageName();
-                if (p != null && TARGET.contentEquals(p)) return r;
-                try { r.recycle(); } catch (Throwable ignored) {}
+                CharSequence p = null;
+                try { p = r.getPackageName(); } catch (Throwable ignored) {}
+                if (p == null || !TARGET.contentEquals(p)) {
+                    safeRecycle(r);
+                    continue;
+                }
+                int dispId = windowDisplayId(w);
+                int layer = 0;
+                boolean focused = false;
+                boolean active = false;
+                try { layer = w.getLayer(); } catch (Throwable ignored) {}
+                try { focused = w.isFocused(); } catch (Throwable ignored) {}
+                try { active = w.isActive(); } catch (Throwable ignored) {}
+                // Prefer virtual display (>0), then focused/active window, then highest layer (popups/dialogs on top).
+                int score = (dispId > 0 ? 100000 : 0)
+                        + (focused ? 10000 : 0)
+                        + (active ? 2000 : 0)
+                        + Math.min(layer, 999);
+                if (score > bestScore) {
+                    safeRecycle(bestRoot);
+                    bestRoot = r;
+                    bestDisplayId = dispId;
+                    bestScore = score;
+                } else {
+                    safeRecycle(r);
+                }
             }
         } catch (Throwable ignored) {}
-        return null;
+        return bestRoot != null ? new TargetWindow(bestRoot, bestDisplayId) : null;
+    }
+
+    private AccessibilityNodeInfo findTargetRoot() {
+        TargetWindow tw = findTargetWindow();
+        return tw != null ? tw.root : null;
+    }
+
+    public int getTargetDisplayId() {
+        TargetWindow tw = findTargetWindow();
+        if (tw == null) return -1;
+        int disp = tw.displayId;
+        safeRecycle(tw.root);
+        return disp;
     }
 
     /** 拍一张正版当前界面的节点快照（虚拟屏上的窗口也能读到）。 */
@@ -259,7 +201,7 @@ public class ZhService extends AccessibilityService {
         } catch (Throwable t) {
             Log.e(TAG, "snapshot", t);
         } finally {
-            try { root.recycle(); } catch (Throwable ignored) {}
+            safeRecycle(root);
         }
         return s;
     }
@@ -281,9 +223,7 @@ public class ZhService extends AccessibilityService {
             try { sn.checked = n.isChecked(); } catch (Throwable ignored) {}
             sn.editable = n.isEditable();
             sn.scrollable = n.isScrollable();
-            Rect r = new Rect();
-            n.getBoundsInScreen(r);
-            sn.bounds = r;
+            n.getBoundsInScreen(sn.bounds);
         } catch (Throwable ignored) {}
         s.nodes.add(sn);
         int cnt = 0;
@@ -295,7 +235,7 @@ public class ZhService extends AccessibilityService {
                 walk(ch, s, idx, depth + 1);
             } catch (Throwable ignored) {
             } finally {
-                if (ch != null) try { ch.recycle(); } catch (Throwable ignored) {}
+                safeRecycle(ch);
             }
         }
     }
@@ -303,34 +243,69 @@ public class ZhService extends AccessibilityService {
     // ---------------- 写（映射到正版） ----------------
 
     public boolean clickByLabel(String q) {
-        if (q == null || q.length() == 0) return false;
+        if (q == null || q.isEmpty()) return false;
         AccessibilityNodeInfo root = findTargetRoot();
         if (root == null) return false;
+        AccessibilityNodeInfo hit = null;
         try {
-            AccessibilityNodeInfo hit = findLabel(root, q, true);
+            hit = findLabel(root, q, true);
             if (hit == null) hit = findLabel(root, q, false);
             if (hit == null) return false;
-            AccessibilityNodeInfo cur = hit;
-            int up = 0;
-            while (cur != null && !cur.isClickable() && up < 8) {
-                cur = cur.getParent();
-                up++;
-            }
-            boolean ok = cur != null && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+
+            boolean ok = clickSelfOrAncestor(hit, root);
             if (!ok) {
-                AccessibilityNodeInfo a = hit;
-                for (int i = 0; i < 8 && a != null && !ok; i++) {
-                    ok = clickFirstActionable(a, 0);
-                    if (!ok) a = a.getParent();
+                AccessibilityNodeInfo cur = hit;
+                boolean ownsCur = false;
+                for (int i = 0; i < 8 && cur != null && !ok; i++) {
+                    ok = clickFirstActionable(cur, 0);
+                    if (!ok) {
+                        AccessibilityNodeInfo next = null;
+                        try { next = cur.getParent(); } catch (Throwable ignored) {}
+                        if (ownsCur && cur != root) safeRecycle(cur);
+                        cur = next;
+                        ownsCur = (next != null && next != root);
+                    }
                 }
+                if (ownsCur && cur != root) safeRecycle(cur);
             }
-            Log.i(TAG, "click [" + q + "] -> " + ok);
+            Log.i(TAG, "click -> " + ok);
             return ok;
         } catch (Throwable t) {
             Log.e(TAG, "clickByLabel", t);
             return false;
         } finally {
-            try { root.recycle(); } catch (Throwable ignored) {}
+            if (hit != null && hit != root) safeRecycle(hit);
+            safeRecycle(root);
+        }
+    }
+
+    public boolean clickFirstMatching(String... labels) {
+        if (labels == null) return false;
+        for (String l : labels) {
+            if (l != null && !l.isEmpty() && clickByLabel(l)) return true;
+        }
+        return false;
+    }
+
+    private boolean clickSelfOrAncestor(AccessibilityNodeInfo hit, AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo cur = hit;
+        boolean ownsCur = false;
+        try {
+            for (int up = 0; cur != null && up < 8; up++) {
+                boolean clickable = false;
+                try { clickable = cur.isClickable(); } catch (Throwable ignored) {}
+                if (clickable) {
+                    return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                AccessibilityNodeInfo next = null;
+                try { next = cur.getParent(); } catch (Throwable ignored) {}
+                if (ownsCur && cur != root) safeRecycle(cur);
+                cur = next;
+                ownsCur = (next != null && next != root);
+            }
+            return false;
+        } finally {
+            if (ownsCur && cur != root) safeRecycle(cur);
         }
     }
 
@@ -352,7 +327,7 @@ public class ZhService extends AccessibilityService {
                     if (clickFirstActionable(c, depth + 1)) return true;
                 } catch (Throwable ignored) {
                 } finally {
-                    if (c != null) try { c.recycle(); } catch (Throwable ignored) {}
+                    safeRecycle(c);
                 }
             }
         } catch (Throwable ignored) {}
@@ -361,7 +336,7 @@ public class ZhService extends AccessibilityService {
 
     /** 当前屏找不到就来回滚着找，找到再点（壳里缓存的节点可能已不在正版当前屏）。 */
     public boolean clickLabelWithScroll(String q) {
-        if (q == null || q.length() == 0) return false;
+        if (q == null || q.isEmpty()) return false;
         if (clickByLabel(q)) return true;
         for (int i = 0; i < 12; i++) {
             if (!scrollForward()) break;
@@ -376,23 +351,30 @@ public class ZhService extends AccessibilityService {
         return false;
     }
 
+    /** Returns a live (unrecycled) node matching {@code q}; caller owns recycling if != root. */
     private AccessibilityNodeInfo findLabel(AccessibilityNodeInfo n, String q, boolean exact) {
         if (n == null) return null;
         try {
-            String t = n.getText() == null ? "" : n.getText().toString();
-            String d = n.getContentDescription() == null ? "" : n.getContentDescription().toString();
+            CharSequence tc = n.getText();
+            CharSequence dc = n.getContentDescription();
+            String t = tc == null ? "" : tc.toString();
+            String d = dc == null ? "" : dc.toString();
             boolean hit = exact ? (t.equals(q) || d.equals(q))
                     : (t.contains(q) || d.contains(q));
             if (hit) return n;
-            for (int i = 0; i < n.getChildCount(); i++) {
+            int cnt = 0;
+            try { cnt = n.getChildCount(); } catch (Throwable ignored) {}
+            for (int i = 0; i < cnt; i++) {
                 AccessibilityNodeInfo c = null;
+                AccessibilityNodeInfo r = null;
                 try {
                     c = n.getChild(i);
-                    AccessibilityNodeInfo r = findLabel(c, q, exact);
+                    r = findLabel(c, q, exact);
                     if (r != null) return r;
                 } catch (Throwable ignored) {
                 } finally {
-                    if (c != null) try { c.recycle(); } catch (Throwable ignored) {}
+                    // Only recycle child when we are NOT returning it (or a descendant? wait: c is only returned if r == c).
+                    if (c != null && c != r) safeRecycle(c);
                 }
             }
         } catch (Throwable ignored) {}
@@ -403,8 +385,9 @@ public class ZhService extends AccessibilityService {
     public boolean setText(String s) {
         AccessibilityNodeInfo root = findTargetRoot();
         if (root == null) return false;
+        AccessibilityNodeInfo e = null;
         try {
-            AccessibilityNodeInfo e = findEditable(root);
+            e = findEditable(root);
             if (e == null) return false;
             Bundle b = new Bundle();
             b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s);
@@ -415,7 +398,8 @@ public class ZhService extends AccessibilityService {
             Log.e(TAG, "setText", t);
             return false;
         } finally {
-            try { root.recycle(); } catch (Throwable ignored) {}
+            if (e != null && e != root) safeRecycle(e);
+            safeRecycle(root);
         }
     }
 
@@ -423,15 +407,18 @@ public class ZhService extends AccessibilityService {
         if (n == null) return null;
         try {
             if (n.isEditable()) return n;
-            for (int i = 0; i < n.getChildCount(); i++) {
+            int cnt = 0;
+            try { cnt = n.getChildCount(); } catch (Throwable ignored) {}
+            for (int i = 0; i < cnt; i++) {
                 AccessibilityNodeInfo c = null;
+                AccessibilityNodeInfo hit = null;
                 try {
                     c = n.getChild(i);
-                    AccessibilityNodeInfo hit = findEditable(c);
+                    hit = findEditable(c);
                     if (hit != null) return hit;
                 } catch (Throwable ignored) {
                 } finally {
-                    if (c != null) try { c.recycle(); } catch (Throwable ignored) {}
+                    if (c != null && c != hit) safeRecycle(c);
                 }
             }
         } catch (Throwable ignored) {}
@@ -449,8 +436,9 @@ public class ZhService extends AccessibilityService {
     private boolean scroll(int action) {
         AccessibilityNodeInfo root = findTargetRoot();
         if (root == null) return false;
+        AccessibilityNodeInfo s = null;
         try {
-            AccessibilityNodeInfo s = findScrollable(root);
+            s = findScrollable(root);
             if (s == null) return false;
             boolean ok = s.performAction(action);
             Log.i(TAG, "scroll -> " + ok);
@@ -458,7 +446,8 @@ public class ZhService extends AccessibilityService {
         } catch (Throwable ignored) {
             return false;
         } finally {
-            try { root.recycle(); } catch (Throwable ignored) {}
+            if (s != null && s != root) safeRecycle(s);
+            safeRecycle(root);
         }
     }
 
@@ -466,22 +455,50 @@ public class ZhService extends AccessibilityService {
         if (n == null) return null;
         try {
             if (n.isScrollable() && n.isVisibleToUser()) return n;
-            for (int i = 0; i < n.getChildCount(); i++) {
+            int cnt = 0;
+            try { cnt = n.getChildCount(); } catch (Throwable ignored) {}
+            for (int i = 0; i < cnt; i++) {
                 AccessibilityNodeInfo c = null;
+                AccessibilityNodeInfo hit = null;
                 try {
                     c = n.getChild(i);
-                    AccessibilityNodeInfo hit = findScrollable(c);
+                    hit = findScrollable(c);
                     if (hit != null) return hit;
                 } catch (Throwable ignored) {
                 } finally {
-                    if (c != null) try { c.recycle(); } catch (Throwable ignored) {}
+                    if (c != null && c != hit) safeRecycle(c);
                 }
             }
         } catch (Throwable ignored) {}
         return null;
     }
 
+    /**
+     * 安全返回操作：仅针对虚拟屏上的正版应用执行返回，绝不向物理主屏发送 GLOBAL_ACTION_BACK
+     * （避免误退出壳界面 MainActivity）。
+     */
+    public boolean backOnVirtualDisplay(Context c) {
+        // 1. 优先点击正版界面内的导航返回/关闭控件
+        if (clickByLabel("Navigate up") || clickByLabel("Back") || clickByLabel("Close")) {
+            return true;
+        }
+        // 2. 通过 Shizuku 向虚拟屏精准注入 KEYCODE_BACK (4)
+        int dispId = getTargetDisplayId();
+        if (dispId <= 0 && c != null) {
+            dispId = Vsd.primaryDisplayId(c);
+        }
+        if (dispId > 0) {
+            return Vsd.sendBackKey(dispId);
+        }
+        return false;
+    }
+
     public boolean back() {
-        try { return performGlobalAction(GLOBAL_ACTION_BACK); } catch (Throwable ignored) { return false; }
+        return backOnVirtualDisplay(this);
+    }
+
+    private static void safeRecycle(AccessibilityNodeInfo node) {
+        if (node == null) return;
+        try { node.recycle(); } catch (Throwable ignored) {}
     }
 }

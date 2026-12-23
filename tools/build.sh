@@ -22,7 +22,12 @@ OUT="${OUT:-build}"
 rm -rf "$OUT/classes" "$OUT/dex" "$OUT/gen" "$OUT/res.zip" "$OUT/app.apk" "$OUT/app_dex.apk" "$OUT/app_aligned.apk" "$OUT/antigravity-zh.apk"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 
-echo "[1/7] aapt2 compile"
+echo "[0/8] validate dict.json"
+if command -v python3 >/dev/null 2>&1; then
+  python3 tools/validate_dict.py
+fi
+
+echo "[1/8] aapt2 compile"
 "$AAPT2" compile --dir res -o "$OUT/res.zip"
 
 echo "[2/7] aapt2 link"
@@ -73,4 +78,6 @@ MSG
     --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
     --out "$OUT/antigravity-zh.apk" "$OUT/app_aligned.apk"
 fi
+echo "[8/8] apksigner verify"
+"$APKSIGNER" verify --verbose "$OUT/antigravity-zh.apk"
 ls -lh "$OUT/antigravity-zh.apk"
