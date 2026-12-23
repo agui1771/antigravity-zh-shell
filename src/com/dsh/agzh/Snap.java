@@ -33,6 +33,11 @@ public class Snap {
         return null;
     }
 
+    public N findTextStarting(String prefix) {
+        for (N n : nodes) if (n.text != null && n.text.startsWith(prefix)) return n;
+        return null;
+    }
+
     public N findDesc(String d) {
         for (N n : nodes) if (d.equals(n.desc)) return n;
         return null;

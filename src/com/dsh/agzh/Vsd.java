@@ -45,6 +45,9 @@ public final class Vsd {
     static volatile boolean busy = false;
     static volatile long lastTry = 0;
     static volatile long lastReq = 0;
+    static volatile boolean waitingPermission = false;
+    static volatile boolean permRequestedOnce = false;
+    static volatile boolean listenerRegistered = false;
     static volatile String lastMsg = "";
     static volatile Object daemonProc = null;
     static volatile boolean cachedHealthy = false;
@@ -253,23 +256,87 @@ public final class Vsd {
         }
     }
 
+    static synchronized void resetPermissionRequest() {
+        long now = System.currentTimeMillis();
+        // 允许用户在拒绝回调后或等待超时(60s)后重试，但不要丢弃仍在途请求的状态。
+        if (waitingPermission && now - lastReq < 60000) return;
+        waitingPermission = false;
+        permRequestedOnce = false;
+        lastReq = 0;
+    }
+
+    static synchronized void ensurePermissionListener() {
+        if (listenerRegistered) return;
+        try {
+            Class<?> shizuku = shizukuClass();
+            Class<?> listenerCls = Class.forName("rikka.shizuku.Shizuku$OnRequestPermissionResultListener");
+            Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    listenerCls.getClassLoader(),
+                    new Class<?>[]{listenerCls},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, Method m, Object[] args) {
+                            String name = m.getName();
+                            if (m.getDeclaringClass() == Object.class) {
+                                if ("equals".equals(name)) {
+                                    return p == (args == null ? null : args[0]);
+                                }
+                                if ("hashCode".equals(name)) {
+                                    return System.identityHashCode(p);
+                                }
+                                if ("toString".equals(name)) {
+                                    return "ShizukuPermissionResultListener";
+                                }
+                            }
+                            if ("onRequestPermissionResult".equals(name) && args != null && args.length >= 2) {
+                                int code = args[0] instanceof Integer ? (Integer) args[0] : -1;
+                                int result = args[1] instanceof Integer ? (Integer) args[1] : -1;
+                                waitingPermission = false;
+                                Log.i(TAG, "vsd permCallback code=" + code + " result=" + result);
+                                if (result == PackageManager.PERMISSION_GRANTED) {
+                                    lastMsg = "Shizuku 已授权，正在启动守护…";
+                                    lastTry = 0;
+                                } else {
+                                    lastMsg = "Shizuku 授权被拒绝，请点「一键启动」重试";
+                                }
+                            }
+                            return null;
+                        }
+                    });
+            shizuku.getMethod("addRequestPermissionResultListener", listenerCls).invoke(null, proxy);
+            listenerRegistered = true;
+            Log.i(TAG, "vsd permListener registered");
+        } catch (Throwable t) {
+            Log.w(TAG, "permListener register err=" + t);
+        }
+    }
+
     static boolean shizukuGranted() {
         try {
             Object r = shizukuClass().getMethod("checkSelfPermission").invoke(null);
-            return r instanceof Integer && ((Integer) r) == PackageManager.PERMISSION_GRANTED;
+            boolean ok = r instanceof Integer && ((Integer) r) == PackageManager.PERMISSION_GRANTED;
+            if (!ok) {
+                Log.w(TAG, "vsd checkSelfPermission=" + r);
+            }
+            return ok;
         } catch (Throwable t) {
+            Log.w(TAG, "vsd checkSelfPermission err=" + t);
             return false;
         }
     }
 
-    static void requestShizuku() {
-        long now = System.currentTimeMillis();
-        if (now - lastReq < 8000) return;
-        lastReq = now;
+    static synchronized void requestShizuku() {
+        ensurePermissionListener();
+        if (waitingPermission || permRequestedOnce) return;
+        lastReq = System.currentTimeMillis();
+        waitingPermission = true;
+        permRequestedOnce = true;
         try {
             shizukuClass().getMethod("requestPermission", int.class).invoke(null, 7361);
             Log.i(TAG, "vsd requestPermission");
         } catch (Throwable t) {
+            waitingPermission = false;
+            permRequestedOnce = false;
             Log.w(TAG, "requestPermission", t);
         }
     }

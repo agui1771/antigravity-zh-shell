@@ -151,6 +151,7 @@ public final class PageAnalyzer {
         if (isPopup(s)) return PAGE_POPUP;
         if (sheetTop(s) >= 0) return PAGE_SHEET;
         if (s.findTextContaining("Ask anything, or start a run") != null) return PAGE_HOME;
+        if (s.findTextStarting("New on ") != null) return PAGE_HOME;
         if (s.findText("All devices") != null) return PAGE_HOME;
         if (s.findText("What should we work on?") != null) return PAGE_NEW_RUN;
         if (s.findDesc("Send prompt") != null && s.findDesc("Close") != null) return PAGE_NEW_RUN;
@@ -309,6 +310,77 @@ public final class PageAnalyzer {
             if (!l.isEmpty()) return l;
         }
         return "No project";
+    }
+
+    /** Finds the Home screen bottom "new run" button label ("New on <device>" or "Ask anything, or start a run"). */
+    public static String findHomeNewButtonLabel(Snap s) {
+        if (s == null) return "Ask anything, or start a run";
+        Snap.N n = s.findTextStarting("New on ");
+        if (n != null && n.text != null && !n.text.trim().isEmpty()) return n.text.trim();
+        n = s.findTextContaining("Ask anything, or start a run");
+        if (n != null && n.text != null && !n.text.trim().isEmpty()) return n.text.trim();
+        return "Ask anything, or start a run";
+    }
+
+    /** Finds the Home screen top device-selector pill label (e.g. "admin-fie..." or "All devices"). */
+    public static String findHomeDeviceLabel(Snap s) {
+        if (s == null || s.nodes.isEmpty()) return "All devices";
+        if (s.findText("All devices") != null) return "All devices";
+        Rect rootR = s.nodes.get(0).bounds;
+        int w = rootR.width() > 0 ? rootR.width() : 636;
+        int tLim = topLimit(s);
+        for (int i = 0; i < s.nodes.size(); i++) {
+            Snap.N n = s.nodes.get(i);
+            if (!n.clickable) continue;
+            if (n.bounds.top >= rootR.top && n.bounds.bottom <= tLim + 24
+                    && n.bounds.left > w / 10 && n.bounds.right < w * 75 / 100
+                    && n.bounds.width() > w / 6) {
+                String label = s.labelOf(i);
+                if (label != null && !label.trim().isEmpty()
+                        && !label.equals("View options") && !label.equals("Settings")) {
+                    return label.trim();
+                }
+            }
+        }
+        return "All devices";
+    }
+
+    /**
+     * Dynamically finds the optional device selector pill shown next to the project pill
+     * above the composer on the New Run screen. Returns null if only one pill is present.
+     */
+    public static String findNewRunDeviceLabel(Snap s) {
+        if (s == null || s.nodes.isEmpty()) return null;
+        Rect rootR = s.nodes.get(0).bounds;
+        int h = rootR.height() > 0 ? rootR.height() : 1400;
+        int w = rootR.width() > 0 ? rootR.width() : 636;
+        int composerTop = rootR.top + h * 75 / 100;
+        for (Snap.N n : s.nodes) {
+            if (n.editable && n.bounds.top > rootR.top + h * 30 / 100) {
+                composerTop = n.bounds.top;
+                break;
+            }
+        }
+        List<int[]> pills = new ArrayList<>();
+        for (int i = 0; i < s.nodes.size(); i++) {
+            Snap.N n = s.nodes.get(i);
+            if (!n.clickable) continue;
+            if (n.bounds.bottom <= composerTop + 8 && n.bounds.top >= composerTop - h * 18 / 100
+                    && n.bounds.width() > w / 10 && n.bounds.width() < w * 65 / 100) {
+                String label = s.labelOf(i);
+                if (label != null && !label.trim().isEmpty()
+                        && !label.equals("Close") && !label.equals("What should we work on?")
+                        && !label.startsWith("Model:")) {
+                    pills.add(new int[]{i, n.bounds.left});
+                }
+            }
+        }
+        if (pills.size() < 2) return null;
+        Collections.sort(pills, new Comparator<int[]>() {
+            @Override public int compare(int[] a, int[] b) { return Integer.compare(a[1], b[1]); }
+        });
+        String leftLabel = s.labelOf(pills.get(0)[0]);
+        return leftLabel == null || leftLabel.trim().isEmpty() ? null : leftLabel.trim();
     }
 
     /**
